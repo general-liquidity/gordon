@@ -12,7 +12,12 @@
  */
 
 import { createModuleLogger } from "../../infra/logger/index.ts";
-import { getDatabase, executeWithLogging, withTransaction } from "../../infra/storage/database.ts";
+import {
+  getDatabase,
+  getDatabaseGeneration,
+  executeWithLogging,
+  withTransaction,
+} from "../../infra/storage/database.ts";
 import {
   GENESIS_SIGNATURE,
   resolveAuditHmacKey,
@@ -40,16 +45,16 @@ const logger = createModuleLogger("audit-store");
 // Database Setup
 // ============================================================================
 
-let tablesInitialized = false;
+let initializedDatabaseGeneration = -1;
 
 /**
  * Ensure audit tables and indexes exist.
  * Safe to call multiple times — uses CREATE TABLE IF NOT EXISTS.
  */
 export function initAuditTables(): void {
-  if (tablesInitialized) return;
-
   const db = getDatabase();
+  const generation = getDatabaseGeneration();
+  if (initializedDatabaseGeneration === generation) return;
 
   // --- audit_traces ---
   executeWithLogging(
@@ -183,7 +188,7 @@ export function initAuditTables(): void {
   addColumnIfMissing(db, "audit_agent_steps", "durability_class", "durability_class TEXT");
   addColumnIfMissing(db, "audit_tool_calls", "durability_class", "durability_class TEXT");
 
-  tablesInitialized = true;
+  initializedDatabaseGeneration = generation;
   logger.debug("Audit tables initialized");
 }
 
@@ -201,7 +206,8 @@ function addColumnIfMissing(
   column: string,
   columnDef: string,
 ): void {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  using statement = db.prepare(`PRAGMA table_info(${table})`);
+  const cols = statement.all() as { name: string }[];
   if (cols.some((c) => c.name === column)) return;
   executeWithLogging(
     () => db.run(`ALTER TABLE ${table} ADD COLUMN ${columnDef}`),
@@ -350,7 +356,7 @@ export function saveTrace(inputTrace: AuditTrace): AuditTrace {
         }
 
         // Insert the trace row
-        const traceStmt = db.prepare(`
+        using traceStmt = db.prepare(`
         INSERT OR REPLACE INTO audit_traces
           (trace_id, parent_trace_id, trigger_type, trigger_event_type, trigger_source,
            trigger_payload_summary, outcome_type, outcome_position_id, outcome_details,
@@ -383,14 +389,14 @@ export function saveTrace(inputTrace: AuditTrace): AuditTrace {
         );
 
         // Insert agent steps
-        const stepStmt = db.prepare(`
+        using stepStmt = db.prepare(`
         INSERT OR REPLACE INTO audit_agent_steps
           (step_id, trace_id, agent_id, started_at, ended_at,
            reasoning_summary, handed_off_to, handoff_reason, durability_class, step_order)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
-        const toolStmt = db.prepare(`
+        using toolStmt = db.prepare(`
         INSERT INTO audit_tool_calls
           (step_id, tool_name, input_summary, output_summary,
            duration_ms, success, error, durability_class, call_order)
@@ -454,13 +460,11 @@ export function saveTrace(inputTrace: AuditTrace): AuditTrace {
  * when the chain is empty. The next saved trace links onto this.
  */
 function getLastChainSignature(db: ReturnType<typeof getDatabase>): string | null {
+  using statement = db.prepare(
+    "SELECT signature FROM audit_traces WHERE signature IS NOT NULL ORDER BY rowid DESC LIMIT 1",
+  );
   const row = executeWithLogging(
-    () =>
-      db
-        .prepare(
-          "SELECT signature FROM audit_traces WHERE signature IS NOT NULL ORDER BY rowid DESC LIMIT 1",
-        )
-        .get() as { signature: string } | null,
+    () => statement.get() as { signature: string } | null,
     "SELECT last audit chain signature",
   );
   return row?.signature ?? null;
@@ -490,12 +494,10 @@ export function getTrace(traceId: string): AuditTrace | null {
   try {
     ensureTable();
     const db = getDatabase();
+    using statement = db.prepare("SELECT * FROM audit_traces WHERE trace_id = ?");
 
     const traceRow = executeWithLogging(
-      () =>
-        db
-          .prepare("SELECT * FROM audit_traces WHERE trace_id = ?")
-          .get(traceId) as RawTraceRow | null,
+      () => statement.get(traceId) as RawTraceRow | null,
       "SELECT audit_trace by id",
     );
     if (!traceRow) return null;
@@ -835,20 +837,20 @@ function redactTraceContent(trace: AuditTrace): AuditTrace {
  * Load all steps (with their tool calls) for a given trace_id.
  */
 function loadStepsForTrace(db: ReturnType<typeof getDatabase>, traceId: string): AuditAgentStep[] {
+  using stepStatement = db.prepare(
+    "SELECT * FROM audit_agent_steps WHERE trace_id = ? ORDER BY step_order ASC",
+  );
+  using toolStatement = db.prepare(
+    "SELECT * FROM audit_tool_calls WHERE step_id = ? ORDER BY call_order ASC",
+  );
   const stepRows = executeWithLogging(
-    () =>
-      db
-        .prepare("SELECT * FROM audit_agent_steps WHERE trace_id = ? ORDER BY step_order ASC")
-        .all(traceId) as RawStepRow[],
+    () => stepStatement.all(traceId) as RawStepRow[],
     "SELECT audit_agent_steps for trace",
   );
 
   return stepRows.map((stepRow) => {
     const toolRows = executeWithLogging(
-      () =>
-        db
-          .prepare("SELECT * FROM audit_tool_calls WHERE step_id = ? ORDER BY call_order ASC")
-          .all(stepRow.step_id) as RawToolCallRow[],
+      () => toolStatement.all(stepRow.step_id) as RawToolCallRow[],
       "SELECT audit_tool_calls for step",
     );
     const toolCalls = toolRows.map(rowToToolCall);
