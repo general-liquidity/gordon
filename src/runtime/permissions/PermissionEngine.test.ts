@@ -49,6 +49,31 @@ describe("PermissionEngine", () => {
     _resetDefaultTrustTrajectoryForTests();
   });
 
+  it("invalidates an old account's pending and remembered authority, but keeps loaded operator policy", async () => {
+    const store = new RuntimeStore(createDefaultRuntimeSessionState("authority-test"));
+    const engine = new PermissionEngine(store);
+    engine.installOperatorRules([{
+      id: "loaded-deny", toolName: "cancel_order", decision: "deny", scope: "persistent",
+      createdAt: new Date().toISOString(), createdBy: "test operator settings",
+    }]);
+    const withAccount = (connectionIdentity: string, threadId = "thread-1") => ({
+      ...context, threadId,
+      exchange: { exchangeId: "fixture", isSandbox: false, connectionIdentity },
+    });
+    const one = await engine.evaluate("place_market_order", withAccount("a"), createPolicy(), { size: 1 });
+    const two = await engine.evaluate("place_market_order", withAccount("a"), createPolicy(), { size: 2 });
+    engine.approve(one.request!.id, { actor: "operator", persist: true });
+    const switched = await engine.evaluate("place_market_order", withAccount("b"), createPolicy(), { size: 2 });
+    expect(switched.status).toBe("pending");
+    expect(switched.request?.id).not.toBe(two.request!.id);
+    expect(engine.approve(two.request!.id)).toBeNull();
+    expect(engine.listRecent().find((item) => item.id === two.request!.id)?.status).toBe("expired");
+    expect(engine.listRules().map((rule) => rule.id)).toEqual(["loaded-deny"]);
+    const anotherThread = await engine.evaluate("place_market_order", withAccount("b", "thread-2"), createPolicy(), { size: 2 });
+    expect(anotherThread.request?.id).not.toBe(switched.request!.id);
+    expect(engine.approve(switched.request!.id)).toBeNull();
+  });
+
   it("queues high-risk approvals and resolves them via explicit approval", async () => {
     const store = new RuntimeStore(createDefaultRuntimeSessionState("app"));
     store.setSession({

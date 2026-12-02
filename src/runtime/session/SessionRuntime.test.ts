@@ -14,6 +14,35 @@ afterEach(() => {
 });
 
 describe("SessionRuntime", () => {
+  it("resuming the same thread expires active requests instead of carrying approval forward", async () => {
+    const info = { resourceId: "operator", threadId: "existing", isNewSession: false, previousThreadId: null };
+    const context = {
+      userId: info.resourceId, threadId: info.threadId,
+      config: { permissionMode: "ask" },
+    } as never;
+    const factory = new SessionRuntimeFactory({
+      resolveContext: async () => context,
+      sessionController: {
+        captureState: async () => ({}),
+        resumeSession: async () => info,
+        getCurrentSession: async () => info,
+      } as never,
+    });
+    try {
+      const runtime = factory.get("same-thread-resume-test");
+      await runtime.resumeSession();
+      const first = await runtime.evaluateToolAccess("place_market_order", context, { quantity: 1 });
+      expect(first.status).toBe("pending");
+      await runtime.resumeSession();
+      expect(runtime.approvePendingRequest(first.requestId!)).toBeNull();
+      expect(runtime.getRecentApprovals()[0]).toMatchObject({ id: first.requestId, status: "expired" });
+      const next = await runtime.evaluateToolAccess("place_market_order", context, { quantity: 1 });
+      expect(next.status).toBe("pending");
+      expect(next.requestId).not.toBe(first.requestId);
+    } finally {
+      factory.dispose();
+    }
+  });
   it("preserves routed tool metadata when syncing tooling state", () => {
     const factory = new SessionRuntimeFactory({
       resolveContext: async () =>

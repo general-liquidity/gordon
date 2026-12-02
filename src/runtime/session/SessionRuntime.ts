@@ -437,6 +437,7 @@ export class SessionRuntime {
       await this.sessionController.restoreState(checkpoint);
       throw error;
     }
+    this.permissionEngine.resetTransientAuthority("A session was initialized. Request fresh approval.");
     this.runtimeStore.setSession(
       {
         runtimeId: this.runtimeId,
@@ -461,6 +462,7 @@ export class SessionRuntime {
       await this.sessionController.restoreState(checkpoint);
       throw error;
     }
+    this.permissionEngine.resetTransientAuthority("A session was resumed. Request fresh approval.");
     this.runtimeStore.setSession(
       {
         runtimeId: this.runtimeId,
@@ -485,6 +487,7 @@ export class SessionRuntime {
       await this.sessionController.restoreState(checkpoint);
       throw error;
     }
+    this.permissionEngine.resetTransientAuthority("A new session was started. Request fresh approval.");
     this.runtimeStore.setSession(
       {
         runtimeId: this.runtimeId,

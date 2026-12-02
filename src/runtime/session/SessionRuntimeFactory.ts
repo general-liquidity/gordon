@@ -49,7 +49,7 @@ function isOperatorSettingsEnabled(): boolean {
  * No-op when the OPERATOR_SETTINGS flag is off. Failures are logged but
  * non-fatal — runtime construction never blocks on settings loading.
  */
-function applyOperatorSettings(runtimeStore: RuntimeStore, runtimeId: string): void {
+function applyOperatorSettings(permissionEngine: PermissionEngine, runtimeId: string): void {
   if (!isOperatorSettingsEnabled()) return;
   try {
     const result = loadOperatorSettings();
@@ -64,10 +64,7 @@ function applyOperatorSettings(runtimeStore: RuntimeStore, runtimeId: string): v
       });
     }
     if (result.rules.length > 0) {
-      const existing = runtimeStore.getState().approvals.rules;
-      runtimeStore.setApprovalState({
-        rules: [...existing, ...result.rules],
-      });
+      permissionEngine.installOperatorRules(result.rules);
       factoryLogger.info("Applied operator interruptOn rules", {
         runtimeId,
         added: result.rules.length,
@@ -173,7 +170,7 @@ export class SessionRuntimeFactory {
     // FW5b — apply operator-authored interruptOn rules from
     // .claude/settings.json on top of hydrated state. Behind
     // GORDON_OPERATOR_SETTINGS flag; no-op until enabled.
-    applyOperatorSettings(runtimeStore, runtimeId);
+    applyOperatorSettings(permissionEngine, runtimeId);
 
     const schedulePersist = () => {
       const existingTimer = this.persistTimers.get(runtimeId);

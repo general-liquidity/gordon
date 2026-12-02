@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 
 import type { GordonContext } from "../../infra/agents/types.ts";
 import { emitHook, runHooks } from "../../infra/hooks/engine.ts";
+import { exchangePortfolioIdentity } from "../../infra/safety/portfolioIdentity.ts";
 import type {
   RuntimeApprovalRequest,
   RuntimeApprovalRule,
@@ -218,9 +219,68 @@ export class PermissionEngine {
     (input: PermissionHookInput) => PermissionHookDecision | Promise<PermissionHookDecision>
   > = [defaultClassifier];
   private readonly approvalArgs = new Map<string, unknown>();
+  private readonly brokerConnectionIds = new WeakMap<object, string>();
+  private operatorRules: RuntimeApprovalRule[] = [];
+  private authorityEpoch = randomUUID();
+  private authorityScope?: string;
 
   constructor(runtimeStore: RuntimeStore) {
     this.runtimeStore = runtimeStore;
+  }
+
+  /** Loader-owned policy is distinct from grants obtained during a previous session. */
+  installOperatorRules(rules: RuntimeApprovalRule[]): void {
+    this.operatorRules = rules.map((rule) => ({ ...rule }));
+    this.runtimeStore.setApprovalState({ rules: [...this.operatorRules] });
+  }
+
+  resetTransientAuthority(reason: string): void {
+    this.authorityEpoch = randomUUID();
+    this.authorityScope = undefined;
+    this.approvalArgs.clear();
+    const { pending, recent, rules } = this.runtimeStore.getState().approvals;
+    const pendingIds = new Set(pending.map((item) => item.id));
+    const decidedAt = new Date().toISOString();
+    const policyIds = new Set(this.operatorRules.map((item) => item.id));
+    if (pending.length || rules.length !== policyIds.size || rules.some((rule) => !policyIds.has(rule.id))) {
+      this.runtimeStore.setApprovalState({
+        pending: [],
+        recent: [
+          ...pending.map((item) => ({ ...item, status: "expired" as const, reason, decidedAt })),
+          ...recent.filter((item) => !pendingIds.has(item.id)),
+        ].slice(0, 50),
+        rules: this.operatorRules.map((rule) => ({ ...rule })),
+      });
+    }
+  }
+
+  captureAuthority(context: GordonContext): string {
+    const state = this.runtimeStore.getState().session;
+    const broker = context.broker;
+    let brokerConnection: string | undefined;
+    if (broker) {
+      brokerConnection = this.brokerConnectionIds.get(broker) ?? randomUUID();
+      this.brokerConnectionIds.set(broker, brokerConnection);
+    }
+    const exchange = context.exchange;
+    const scope = JSON.stringify([
+      context.runtime?.sessionId ?? state.sessionId,
+      context.threadId ?? context.runtime?.threadId ?? state.threadId ?? state.snapshot?.threadId,
+      context.userId ?? state.resourceId,
+      context.config?.permissionMode,
+      context.credentialProfile,
+      exchange && [exchange.exchangeId, exchangePortfolioIdentity(exchange), exchange.isSandbox],
+      broker && [broker.brokerId, brokerConnection, broker.isPaper],
+    ]);
+    if (this.authorityScope !== undefined && this.authorityScope !== scope) {
+      this.resetTransientAuthority("The thread, mode, or venue-account connection changed. Request fresh approval.");
+    }
+    this.authorityScope = scope;
+    return this.authorityEpoch;
+  }
+
+  isCurrentAuthority(epoch: string): boolean {
+    return this.authorityEpoch === epoch;
   }
 
   registerHook(
@@ -271,8 +331,12 @@ export class PermissionEngine {
     policy: RuntimeToolPolicyDecision,
     args?: unknown,
   ): Promise<PermissionEvaluation> {
+    const authority = this.captureAuthority(context);
     const runtimeState = this.runtimeStore.getState();
     const tool = policy.tool;
+    const staleAuthority = (): PermissionEvaluation => ({
+      status: "blocked", source: "policy", reason: "The approval context changed during this action.",
+    });
 
     if (!policy.allowed) {
       return {
@@ -345,6 +409,7 @@ export class PermissionEngine {
     };
     for (const hook of this.hooks) {
       const decision = await hook(hookInput);
+      if (!this.isCurrentAuthority(authority)) return staleAuthority();
       if (decision.decision === "abstain") {
         continue;
       }
@@ -436,6 +501,7 @@ export class PermissionEngine {
         decision.reason,
         args,
       );
+      if (!this.isCurrentAuthority(authority)) return staleAuthority();
       if (approvalHook.blocked) {
         return { status: "blocked", source: "hook", reason: approvalHook.reason };
       }
@@ -462,6 +528,7 @@ export class PermissionEngine {
       policy.reason,
       args,
     );
+    if (!this.isCurrentAuthority(authority)) return staleAuthority();
     if (approvalHook.blocked) {
       return { status: "blocked", source: "hook", reason: approvalHook.reason };
     }
