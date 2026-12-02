@@ -9,7 +9,7 @@ import {
 } from "../../../backtest/optimization/overfitting.ts";
 import type { BacktestMetrics, BacktestResult, OHLC, Trade } from "../../../backtest/types.ts";
 import { walkForwardTest } from "../../../backtest/analysis/walk-forward.ts";
-import type { Strategy } from "../../../strategies/types.ts";
+import type { BacktestStrategy } from "./backtest-strategy.ts";
 import type { Exchange } from "../../exchange/types.ts";
 import { backfillOHLCV } from "../../data/backfill.ts";
 import { readCandles, type CachedCandle } from "../../data/ohlcvCache.ts";
@@ -69,7 +69,7 @@ const TIMEFRAME_MS: Record<string, number> = {
 export interface ProcessSystematicBacktestInput {
   strategyId: string;
   strategyName: string;
-  strategy?: Strategy;
+  strategy?: BacktestStrategy;
   candles: OHLC[];
   backtestResult: BacktestResult;
   fetchMetadata: HistoricalFetchMetadata;

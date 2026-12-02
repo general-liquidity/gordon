@@ -27,11 +27,24 @@ import {
 } from "../trading/trading.ts";
 import { checkRiskTool as implCheckRisk } from "../trading/risk-gate.ts";
 import { triageExecution } from "../../../trading/execution/executionTriage.ts";
-import { runBacktestTool as implRunBacktest } from "../strategy/backtest/backtest.ts";
+import {
+  executeHistoricalBacktest,
+  replayFrozenBacktest,
+} from "../strategy/backtest/backtest.ts";
 import type { BacktestResult } from "../../../../backtest/types.ts";
 import { analyzeBacktestResult } from "../../../../backtest/analysis/analysis.ts";
 import { computeVerdict } from "../../../../backtest/analysis/verdict.ts";
-import { recordBacktestRun, getBacktestRun, detectDrift } from "../../../data/backtestSnapshots.ts";
+import {
+  computeInputsHash,
+  detectDrift,
+  getBacktestRun,
+  recordBacktestRun,
+} from "../../../data/backtestSnapshots.ts";
+import {
+  backtestResultDigest,
+  digestBacktestEvidence,
+  type BacktestReplayManifest,
+} from "../../../data/backtestReplay.ts";
 import { auditLog } from "../../../platform/audit/index.ts";
 import { getMemoryManager } from "../../../../core/memory/index.ts";
 import { hasRecentSymbolObservation } from "../../observation/symbolObservationTracker.ts";
@@ -1111,14 +1124,11 @@ export const backtestTool = createTool({
     "symbol, timeframe, window, params) + result + an inputs hash. The",
     "returned `runId` is the durable handle.",
     "",
-    "  - `replayRunId`: re-run with the SAME inputs as a prior snapshot",
-    "    and compare against the stored result. Drift in Sharpe / win",
-    "    rate / trade count surfaces either a venue restatement (data",
-    "    changed under us) or a strategy-code regression. Output adds a",
-    "    `drift` block when this is set.",
-    "  - `comparedToRunId`: take the prior run's inputs AS-IS but apply",
-    "    CURRENT params on top. Use to isolate parameter-tuning effects",
-    "    from data effects.",
+    "  - `replayRunId` recomputes from the original stored candles, costs, and strategy with",
+    "    the original Gordon build. It never refreshes providers or changes validation state.",
+    "  - `refreshComparedToRunId` reruns the same market and window on newly fetched data.",
+    "    Specify capital, commission or strategy overrides explicitly. Changed inputs are listed.",
+    "    This is not a controlled parameter comparison or an exact replay.",
     "",
     "Signal decay: every run returns a `decay` block comparing the window length",
     "against the signal's half-life. When the window is longer than the half-life,",
@@ -1127,8 +1137,8 @@ export const backtestTool = createTool({
     "not a measurement of this strategy. Override with `signalHalfLifeMonths`.",
   ].join("\n"),
   inputSchema: z.object({
-    strategyId: z.string().describe("Strategy slot ID or playbook name (e.g. 'support_bounce')."),
-    symbol: z.string(),
+    strategyId: z.string().optional().describe("Built-in or saved generated strategy ID. Required for a new run."),
+    symbol: z.string().optional().describe("Required for a new run."),
     timeframe: z.enum(["15m", "30m", "1h", "4h", "1d"]).optional(),
     startDate: z.string().optional().describe("ISO date — supersedes `days` when provided."),
     endDate: z.string().optional(),
@@ -1139,19 +1149,22 @@ export const backtestTool = createTool({
       .optional()
       .describe("Lookback days when start/end omitted. Default 90."),
     initialCapitalUsd: z.number().positive().optional().describe("Default 10000."),
+    commission: z.number().min(0).max(1).optional().describe("Commission rate. Default 0.001."),
     market: z.enum(["auto", "crypto", "stocks"]).optional().describe("Default 'auto'."),
     replayRunId: z
       .string()
       .optional()
       .describe(
-        "Re-run an earlier snapshot. All other input fields are overridden by the stored snapshot's inputs; only the result is recomputed. Drift detection runs automatically.",
+        "Exact replay from an earlier frozen snapshot. Strategy, market, window, and cost overrides are refused.",
       ),
     comparedToRunId: z
       .string()
       .optional()
       .describe(
-        "Inherit window + strategyId + symbol from this snapshot, but use the CURRENT params from this call. Use to A/B parameter changes against a frozen data window.",
+        "Compatibility alias for refreshComparedToRunId.",
       ),
+    refreshComparedToRunId: z.string().optional()
+      .describe("Explicitly fetch data again for the prior market and window, creating a new run."),
     signalHalfLifeMonths: z
       .number()
       .positive()
@@ -1176,6 +1189,15 @@ export const backtestTool = createTool({
     equityCurve: z.array(z.number()).optional(),
     trades: z.array(z.unknown()).optional(),
     summary: z.string(),
+    errorCode: z.string().optional(),
+    evidence: z.object({
+      mode: z.enum(["new", "exact_replay", "fresh_comparison"]),
+      replayable: z.boolean(),
+      sourceRunId: z.string().optional(),
+      candleDigest: z.string().optional(),
+      resultDigest: z.string().optional(),
+      changedInputs: z.array(z.string()).optional(),
+    }).optional(),
     drift: z
       .object({
         hasDrift: z.boolean(),
@@ -1199,121 +1221,146 @@ export const backtestTool = createTool({
   }),
   execute: async (
     args: {
-      strategyId: string;
-      symbol: string;
+      strategyId?: string;
+      symbol?: string;
       timeframe?: string;
       startDate?: string;
       endDate?: string;
       days?: number;
       initialCapitalUsd?: number;
+      commission?: number;
       market?: "auto" | "crypto" | "stocks";
       replayRunId?: string;
       comparedToRunId?: string;
+      refreshComparedToRunId?: string;
       signalHalfLifeMonths?: number;
       liveHorizonMonths?: number;
     },
     execContext?: MastraExecutionContext,
   ) => {
-    // If a prior runId is referenced, pull its frozen inputs. replayRunId
-    // overrides the whole input bundle; comparedToRunId only inherits
-    // window + strategy + symbol (params come from THIS call).
-    let strategyId = args.strategyId;
-    let symbol = args.symbol;
-    let timeframe = args.timeframe ?? "4h";
-    let startDate = args.startDate;
-    let endDate = args.endDate;
-    let days = args.days;
-    let storedSnapshotResult: unknown | null = null;
-
-    if (args.replayRunId) {
-      const prior = getBacktestRun(args.replayRunId);
-      if (!prior) {
-        return {
-          runId: args.replayRunId,
-          inputsHash: "",
-          metrics: { error: `replayRunId not found: ${args.replayRunId}` },
-          summary: `replayRunId not found: ${args.replayRunId}`,
-        };
-      }
-      strategyId = prior.strategyId;
-      symbol = prior.symbol;
-      timeframe = prior.timeframe;
-      startDate = new Date(prior.fromTs).toISOString();
-      endDate = new Date(prior.toTs).toISOString();
-      days = undefined;
-      storedSnapshotResult = prior.result;
-    } else if (args.comparedToRunId) {
-      const prior = getBacktestRun(args.comparedToRunId);
-      if (!prior) {
-        return {
-          runId: args.comparedToRunId,
-          inputsHash: "",
-          metrics: { error: `comparedToRunId not found: ${args.comparedToRunId}` },
-          summary: `comparedToRunId not found: ${args.comparedToRunId}`,
-        };
-      }
-      symbol = prior.symbol;
-      timeframe = prior.timeframe;
-      startDate = new Date(prior.fromTs).toISOString();
-      endDate = new Date(prior.toTs).toISOString();
-      days = undefined;
-      storedSnapshotResult = prior.result;
+    const refreshId = args.refreshComparedToRunId ?? args.comparedToRunId;
+    const sourceRunId = args.replayRunId ?? refreshId;
+    const mode: "exact_replay" | "fresh_comparison" | "new" =
+      args.replayRunId ? "exact_replay" : refreshId ? "fresh_comparison" : "new";
+    const fail = (errorCode: string, error: string) => ({
+      runId: "", inputsHash: "", metrics: { error }, summary: error, errorCode,
+      evidence: { mode, replayable: false, sourceRunId },
+    });
+    if ([args.replayRunId, args.comparedToRunId, args.refreshComparedToRunId].filter(Boolean).length > 1) {
+      return fail("ambiguous_backtest_mode", "Choose either exact replay or a fresh comparison.");
     }
-
-    // Calendar dates take precedence over day count when both could resolve.
-    const hasCalendarRange = Boolean(startDate && endDate);
-    const initialCapital = args.initialCapitalUsd ?? 10000;
-    const commission = 0.001;
-    const result = (await (implRunBacktest.execute as any)(
-      {
-        symbol,
-        strategyId,
-        market: args.market ?? "auto",
-        timeframe,
-        days: hasCalendarRange ? undefined : (days ?? 90),
-        ...(hasCalendarRange && {
-          startTime: new Date(startDate as string).getTime(),
-          endTime: new Date(endDate as string).getTime(),
-        }),
-        initialCapital,
-        commission,
-      },
-      execContext,
-    )) as {
-      result?: unknown;
-      summary?: string;
-      formattedSummary?: string;
-      error?: string;
-    };
-    const backtestResult = isBacktestResult(result.result) ? result.result : null;
-
-    // Resolve the actual ms-epoch window used for the snapshot.
-    const fromTs = hasCalendarRange
-      ? new Date(startDate as string).getTime()
-      : Date.now() - (days ?? 90) * 24 * 60 * 60 * 1000;
-    const toTs = hasCalendarRange ? new Date(endDate as string).getTime() : Date.now();
-
-    // Record the snapshot before returning. Even error results are
-    // recorded — surfaces "this strategy errors on this data" as part
-    // of audit trail. Failures here don't surface to caller.
+    if (args.replayRunId &&
+      [args.symbol, args.strategyId, args.timeframe, args.startDate, args.endDate, args.days,
+        args.market, args.initialCapitalUsd, args.commission].some((value) => value !== undefined)) {
+      return fail("replay_inputs_locked", "Pass only replayRunId to use the original backtest inputs.");
+    }
+    if (refreshId &&
+      [args.symbol, args.timeframe, args.startDate, args.endDate, args.days, args.market]
+        .some((value) => value !== undefined)) {
+      return fail("comparison_window_locked", "Fresh comparison inherits the source run's market, symbol, timeframe, and window.");
+    }
+    let prior: ReturnType<typeof getBacktestRun> = null;
+    try {
+      prior = sourceRunId ? getBacktestRun(sourceRunId) : null;
+    } catch {
+      return fail("backtest_record_unavailable", "The source backtest record could not be read.");
+    }
+    if (sourceRunId && !prior) return fail("backtest_run_not_found", "Backtest run not found: " + sourceRunId);
+    if (prior && prior.inputsHash !== computeInputsHash(
+      prior.strategyId, prior.symbol, prior.timeframe, prior.fromTs, prior.toTs, prior.params,
+    )) {
+      return fail("backtest_record_mismatch", "The source backtest input evidence does not match.");
+    }
+    const priorManifest = prior?.params.replay as BacktestReplayManifest | undefined;
+    const strategyId = args.strategyId ?? prior?.strategyId;
+    const symbol = prior?.symbol ?? args.symbol;
+    const timeframe = prior?.timeframe ?? args.timeframe ?? "4h";
+    const days = args.days ?? 90;
+    const hasCalendarRange = Boolean(prior || (args.startDate && args.endDate));
+    if (!strategyId || !symbol) return fail("missing_backtest_inputs", "A new run requires a strategy and symbol.");
+    if (Boolean(args.startDate) !== Boolean(args.endDate)) {
+      return fail("invalid_backtest_window", "Specify both window boundaries.");
+    }
+    let toTs = prior?.toTs ?? (args.endDate ? new Date(args.endDate).getTime() : Date.now());
+    let fromTs = prior?.fromTs ?? (args.startDate ? new Date(args.startDate).getTime() : toTs - days * 86_400_000);
+    if (!Number.isFinite(fromTs) || !Number.isFinite(toTs) || fromTs >= toTs) {
+      return fail("invalid_backtest_window", "The backtest window must have a valid start before its end.");
+    }
+    const initialCapital = args.initialCapitalUsd ?? priorManifest?.engineParams?.initialCapital ??
+      (typeof prior?.params.initialCapital === "number" ? prior.params.initialCapital : 10000);
+    const commission = args.commission ?? priorManifest?.engineParams?.commissionRate ??
+      (typeof prior?.params.commission === "number" ? prior.params.commission : 0.001);
+    const priorMarket = priorManifest?.metadata?.marketFamily ?? prior?.params.market;
+    const market = priorMarket === "stocks" || priorMarket === "crypto" ? priorMarket : args.market ?? "auto";
+    let manifest: BacktestReplayManifest | undefined;
+    let result: { result?: BacktestResult; summary?: string; formattedSummary?: string; error?: string };
     let runId = "";
     let inputsHash = "";
-    try {
-      const snap = recordBacktestRun({
-        strategyId,
-        symbol,
-        timeframe,
-        fromTs,
-        toTs,
-        params: { initialCapital, commission, market: args.market ?? "auto" },
-        result: result.result ?? { error: result.error },
-      });
-      runId = snap.runId;
-      inputsHash = snap.inputsHash;
-    } catch {
-      // Snapshot write failure is non-fatal — return the result.
+    let changedInputs: string[] | undefined;
+    let errorCode: string | undefined;
+    if (args.replayRunId) {
+      if (!prior || priorManifest?.version !== 1 || !isBacktestResult(prior.result)) {
+        return fail("replay_evidence_unavailable", "This run predates exact replay or did not retain the required evidence.");
+      }
+      if (backtestResultDigest(prior.result) !== priorManifest.resultDigest) {
+        return fail("replay_result_mismatch", "The saved result does not match its stored digest.");
+      }
+      try {
+        const replay = await replayFrozenBacktest(priorManifest);
+        if ("error" in replay) return fail(replay.errorCode, replay.error);
+        result = { ...replay, result: { ...replay.result, id: prior.result.id } };
+      } catch {
+        return fail("replay_evidence_unavailable", "The exact replay evidence or runnable build could not be loaded.");
+      }
+      manifest = priorManifest;
+      runId = prior.runId;
+      inputsHash = prior.inputsHash;
+    } else {
+      const observed = await executeHistoricalBacktest(
+        {
+          symbol, strategyId, market, timeframe, days, initialCapital, commission,
+          ...(hasCalendarRange ? { startTime: fromTs, endTime: toTs } : {}),
+          ...(refreshId ? { fresh: true } : {}),
+        },
+        execContext ?? {},
+        true,
+      );
+      if (observed.errorCode) return fail(observed.errorCode, observed.error ?? "Could not resolve the strategy.");
+      if (observed.error || !observed.result) return fail("backtest_failed", observed.error ?? "Backtest returned no result.");
+      manifest = observed.replayManifest;
+      result = observed;
+      fromTs = manifest?.metadata.startTime ?? fromTs;
+      toTs = manifest?.metadata.endTime ?? toTs;
+      try {
+        const snap = recordBacktestRun({
+          strategyId,
+          symbol: manifest?.metadata.symbol ?? symbol,
+          timeframe,
+          fromTs,
+          toTs,
+          params: { initialCapital, commission, market, replay: manifest },
+          result: observed.result,
+        });
+        runId = snap.runId;
+        inputsHash = snap.inputsHash;
+      } catch {
+        errorCode = "backtest_record_not_written";
+      }
+      if (refreshId) {
+        changedInputs = priorManifest && manifest
+          ? [
+              ["candles", priorManifest.candleDigest, manifest.candleDigest],
+              ["strategy", priorManifest.strategy, manifest.strategy],
+              ["engine", priorManifest.buildDigest, manifest.buildDigest],
+              ["costs_or_capital", priorManifest.engineParams, manifest.engineParams],
+              ["market_or_feed", [priorManifest.metadata.marketFamily, priorManifest.metadata.sourceId],
+                [manifest.metadata.marketFamily, manifest.metadata.sourceId]],
+            ].filter(([, oldValue, newValue]) => digestBacktestEvidence(oldValue) !== digestBacktestEvidence(newValue))
+              .map(([name]) => String(name))
+          : ["source_evidence_unavailable"];
+      }
     }
-
+    const backtestResult = result.result;
     // Decay validity of the window that was actually measured. A window longer than the
     // edge's half-life makes the reported metrics an average over a period in which the
     // signal half-died, so it leads the summary rather than trailing it.
@@ -1332,6 +1379,15 @@ export const backtestTool = createTool({
       analysis?: unknown;
       verdict?: unknown;
       summary: string;
+      errorCode?: string;
+      evidence: {
+        mode: "new" | "exact_replay" | "fresh_comparison";
+        replayable: boolean;
+        sourceRunId?: string;
+        candleDigest?: string;
+        resultDigest?: string;
+        changedInputs?: string[];
+      };
       drift?: {
         hasDrift: boolean;
         deltas: Record<string, number | null>;
@@ -1351,6 +1407,11 @@ export const backtestTool = createTool({
     } = {
       runId,
       inputsHash,
+      errorCode,
+      evidence: {
+        mode, sourceRunId, replayable: Boolean(runId && manifest), changedInputs,
+        candleDigest: manifest?.candleDigest, resultDigest: manifest?.resultDigest,
+      },
       metrics: result.result ?? {},
       summary: decayReport.headline ? `${decayReport.headline}\n\n${baseSummary}` : baseSummary,
       decay: {
@@ -1377,12 +1438,14 @@ export const backtestTool = createTool({
       );
     }
 
-    if (storedSnapshotResult !== null) {
-      const drift = detectDrift(storedSnapshotResult, result.result ?? {});
+    if (prior) {
+      const drift = detectDrift(prior.result, result.result ?? {});
       out.drift = {
         hasDrift: drift.hasDrift,
         deltas: Object.fromEntries(Object.entries(drift.deltas).map(([k, v]) => [k, v ?? null])),
-        interpretation: drift.interpretation,
+        interpretation: args.replayRunId
+          ? "Deterministic replay matches the saved result digest."
+          : "Fresh comparison. Metric changes may reflect several changed inputs.",
       };
     }
 

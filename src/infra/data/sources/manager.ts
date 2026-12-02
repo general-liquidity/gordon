@@ -172,13 +172,16 @@ export class DataSourceManager {
    * @param params - OHLC fetch parameters
    * @returns Fetch result including candles, source info, and timing
    */
-  async fetchOHLCWithMetadata(params: OHLCParams): Promise<DataFetchResult> {
+  async fetchOHLCWithMetadata(
+    params: OHLCParams,
+    { fresh = false }: { fresh?: boolean } = {},
+  ): Promise<DataFetchResult> {
     const startTime = performance.now();
     const { symbol, timeframe } = params;
 
     // 1. Check cache first
     logger.debug("Checking cache", { symbol, timeframe });
-    const cached = await this.cache.get(params);
+    const cached = fresh ? null : await this.cache.get(params);
 
     if (cached !== null) {
       const fetchTimeMs = performance.now() - startTime;
@@ -265,7 +268,7 @@ export class DataSourceManager {
         }
 
         // 3. Cache successful results
-        await this.cache.set(params, candles, source.id);
+        if (!fresh) await this.cache.set(params, candles, source.id);
 
         const fetchTimeMs = performance.now() - startTime;
         logger.info("Fetched from source", {

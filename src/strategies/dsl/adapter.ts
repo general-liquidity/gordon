@@ -30,6 +30,11 @@ export class DSLStrategyAdapter {
     this.name = dsl.name;
   }
 
+  resetForBacktest(): void {
+    this.prevBar = undefined;
+    this.prevIndicators = undefined;
+  }
+
   /**
    * Generate a trading signal based on the DSL rules.
    * This is the main interface for the backtesting engine.

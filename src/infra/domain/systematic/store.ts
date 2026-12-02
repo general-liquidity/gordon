@@ -1,4 +1,4 @@
-import { getDatabase } from "../../storage/database.ts";
+import { getDatabase, getDatabaseGeneration } from "../../storage/database.ts";
 import { createModuleLogger } from "../../logger/index.ts";
 import type { OHLC } from "../../../backtest/types.ts";
 import type {
@@ -12,12 +12,11 @@ import type {
 
 const logger = createModuleLogger("systematic-store");
 
-let initialized = false;
+let initializedGeneration: number | undefined;
 
 export function initSystematicTables(): void {
-  if (initialized) return;
-
   const db = getDatabase();
+  if (initializedGeneration === getDatabaseGeneration()) return;
 
   db.run(`
     CREATE TABLE IF NOT EXISTS systematic_datasets (
@@ -141,7 +140,7 @@ export function initSystematicTables(): void {
     "CREATE INDEX IF NOT EXISTS idx_systematic_lifecycle_strategy ON systematic_lifecycle_events(strategy_id, created_at)",
   );
 
-  initialized = true;
+  initializedGeneration = getDatabaseGeneration();
   try {
     db.run("ALTER TABLE systematic_validation_runs ADD COLUMN bias_json TEXT");
   } catch {
@@ -154,7 +153,7 @@ export function initSystematicTables(): void {
  *  (swapped) DB. Tests rotate the DB path between cases; without this the
  *  latch would skip table creation on the new database. */
 export function _resetSystematicTablesForTests(): void {
-  initialized = false;
+  initializedGeneration = undefined;
 }
 
 export function saveDatasetRecord(record: DatasetRecord): void {

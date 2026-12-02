@@ -11,6 +11,7 @@
  */
 
 import { strategyRegistry, type StrategyId } from "../../strategies/index.ts";
+import { resolveBacktestStrategy } from "../../infra/domain/systematic/backtest-strategy.ts";
 import {
   listGeneratedStrategies,
   loadGeneratedStrategy,
@@ -285,30 +286,27 @@ Example:
     };
   }
 
-  // Check if strategy exists
-  const builtIn = strategyRegistry.get(strategyId as StrategyId);
-  const generated = builtIn ? null : await loadGeneratedStrategy(strategyId);
-
-  if (!builtIn && !generated) {
+  const resolved = await resolveBacktestStrategy(strategyId);
+  if (!resolved.ok) {
     return {
       success: false,
-      message: `Strategy "${strategyId}" not found`,
+      message: resolved.error,
     };
   }
 
-  const strategy = builtIn || generated;
+  const { strategy, timeframes } = resolved;
   const normalizedSymbol = (symbol || "BTCUSDT").toUpperCase();
 
   return {
     success: true,
-    message: `Ready to backtest strategy "${strategy!.name}" on ${normalizedSymbol}`,
+    message: `Ready to backtest strategy "${strategy.name}" on ${normalizedSymbol}`,
     data: {
       action: "backtest_strategy",
       strategyId,
-      strategyName: strategy!.name,
+      strategyName: strategy.name,
       symbol: normalizedSymbol,
       suggestedParams: {
-        timeframe: strategy!.timeframes[0] || "4h",
+        timeframe: timeframes[0] || "4h",
         days: 90,
       },
       prompt: `Run a backtest for the "${strategyId}" strategy on ${normalizedSymbol} using the default timeframe and 90 days of data.`,

@@ -139,6 +139,7 @@ interface BacktestableStrategy {
   id: string;
   name: string;
   generateSignal(bar: OHLC, indicators: IndicatorState, position: Position | null): Signal | null;
+  resetForBacktest?: () => void;
   kellyParams?: {
     winRate: number;
     avgWin: number;
@@ -227,6 +228,7 @@ export class BacktestEngine {
     strategyParams?: ParameterSet,
   ): BacktestEngineResult {
     const adjustedStrategy = this.applyStrategyParams(strategy, strategyParams);
+    if ("resetForBacktest" in adjustedStrategy) adjustedStrategy.resetForBacktest?.();
     // Reset state for fresh run
     this.reset();
 
@@ -339,9 +341,9 @@ export class BacktestEngine {
       let signal: Signal | null;
 
       if (generator.length >= 4) {
-        signal = generator(bar, index, data, indicators);
+        signal = generator.call(strategy, bar, index, data, indicators);
       } else {
-        signal = generator(bar, indicators, this.position);
+        signal = generator.call(strategy, bar, indicators, this.position);
       }
 
       if (signal) {

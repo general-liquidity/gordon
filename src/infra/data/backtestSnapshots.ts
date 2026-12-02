@@ -1,31 +1,16 @@
 /**
- * Backtest run snapshots — durable record of every backtest invocation
- * so re-runs can be audited for data + strategy drift.
- *
- * Pattern adapted from ArcticDB's versioned-write model (Man Group, BSL).
- * Gordon's variant is narrower: the implementation-module backtest path
- * fetches its own candles, so we cannot guarantee identical-inputs replay
- * without restructuring that fetch layer. What we CAN guarantee:
- *
- *   - Every run gets a hash of (strategy, symbol, timeframe, window,
- *     params). Re-running with replayRunId pins those inputs and
- *     compares the new result against the stored result. Divergence
- *     surfaces both data restatement (venue corrections) and strategy
- *     code regressions (refactors that silently change behavior).
- *
- *   - The stored result is the canonical record of what a given input
- *     produced at recordedAt. Reviewing old plans, eval-harness
- *     comparisons, and "is this drift real?" investigations all key
- *     off this.
+ * Durable backtest result and request receipts. New exact replay manifests
+ * bind to candle bytes in the existing systematic snapshot store. Older
+ * records remain readable for comparison but cannot claim exact replay.
  *
  * Storage: same gordon.db file. Pruning is manual (pruneRunsBefore).
  */
 
 import { createHash } from "node:crypto";
 import { randomUUID } from "node:crypto";
-import { getDatabase, executeWithLogging } from "../storage/database.ts";
+import { getDatabase, getDatabaseGeneration, executeWithLogging } from "../storage/database.ts";
 
-let tableInitialized = false;
+let tableGeneration: number | undefined;
 
 export interface BacktestSnapshotInput {
   strategyId: string;
@@ -51,8 +36,8 @@ export interface BacktestSnapshot extends BacktestSnapshotInput {
 }
 
 function ensureTable(): void {
-  if (tableInitialized) return;
   const db = getDatabase();
+  if (tableGeneration === getDatabaseGeneration()) return;
   executeWithLogging(
     () =>
       db.run(`
@@ -85,11 +70,11 @@ function ensureTable(): void {
       ),
     "CREATE INDEX idx_backtest_runs_recorded_at",
   );
-  tableInitialized = true;
+  tableGeneration = getDatabaseGeneration();
 }
 
 export function _resetBacktestSnapshotsForTests(): void {
-  tableInitialized = false;
+  tableGeneration = undefined;
   try {
     const db = getDatabase();
     db.run("DROP TABLE IF EXISTS backtest_runs");
@@ -158,10 +143,10 @@ export function recordBacktestRun(input: BacktestSnapshotInput): BacktestSnapsho
     ],
   );
   return {
+    ...input,
     runId,
     recordedAt,
     inputsHash,
-    ...input,
     symbol: input.symbol.toUpperCase(),
   };
 }
@@ -314,7 +299,8 @@ export function extractComparableMetrics(result: unknown): ComparableMetrics {
     maxDrawdown: findNumber("maxDrawdown") ?? findNumber("max_drawdown"),
     winRate: findNumber("winRate") ?? findNumber("win_rate"),
     totalReturn: findNumber("totalReturn") ?? findNumber("total_return"),
-    tradeCount: findNumber("tradeCount") ?? findNumber("trades") ?? findNumber("numTrades"),
+    tradeCount:
+      findNumber("tradeCount") ?? findNumber("totalTrades") ?? findNumber("trades") ?? findNumber("numTrades"),
   };
 }
 

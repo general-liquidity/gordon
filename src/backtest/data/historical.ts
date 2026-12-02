@@ -156,6 +156,7 @@ export async function fetchHistoricalDataRangeWithMetadata(
   timeframe: string,
   startTime: number,
   endTime: number,
+  options?: { fresh?: boolean },
 ): Promise<HistoricalFetchResult> {
   const normalizedSymbol = normalizeSymbol(client, symbol);
   const { manager, sourceKind, marketFamily } = buildManager(client);
@@ -164,7 +165,7 @@ export async function fetchHistoricalDataRangeWithMetadata(
     timeframe,
     startTime,
     endTime,
-  });
+  }, options);
 
   const data = mapToOHLC(result.candles);
   logger.info("Fetched historical data", {

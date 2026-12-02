@@ -79,6 +79,17 @@ import {
   resolveInstrument,
 } from "../../../../domain/markets/instruments.ts";
 import { ensureDataset } from "../../../../domain/systematic/service.ts";
+import { getDatasetSnapshot } from "../../../../domain/systematic/store.ts";
+import {
+  instantiateBacktestStrategy,
+  resolveBacktestStrategy,
+} from "../../../../domain/systematic/backtest-strategy.ts";
+import {
+  backtestBuildDigest,
+  backtestCandleDigest,
+  backtestResultDigest,
+  type BacktestReplayManifest,
+} from "../../../../data/backtestReplay.ts";
 import type { Exchange } from "../../../../exchange/types.ts";
 import type { BackgroundEligibleTool } from "../../../background/backgroundDispatch.ts";
 
@@ -232,6 +243,7 @@ async function fetchHistoricalSeries(
     days?: number;
     startTime?: number;
     endTime?: number;
+    fresh?: boolean;
   },
 ): Promise<{
   data: Array<{
@@ -253,7 +265,7 @@ async function fetchHistoricalSeries(
     // shallow getCandles(limit) window. Falls back to the legacy
     // DataSourceManager path if the cache yields nothing (e.g. an exchange
     // whose deep history is unavailable).
-    if (selection.marketFamily === "crypto") {
+    if (selection.marketFamily === "crypto" && !params.fresh) {
       const datasetResult = await fetchRangeViaDataset(
         selection.client as Exchange,
         selection.normalizedSymbol,
@@ -271,6 +283,7 @@ async function fetchHistoricalSeries(
       params.timeframe,
       params.startTime,
       params.endTime,
+      { fresh: params.fresh },
     );
     return result;
   }
@@ -326,7 +339,7 @@ function buildEngineParams(
 }
 
 function buildBacktestResult(
-  strategy: Strategy,
+  strategy: Pick<Strategy, "name">,
   config: BacktestConfig,
   engineResult: ReturnType<typeof runBacktest>,
   executionTime: number,
@@ -347,7 +360,7 @@ function buildBacktestResult(
   }));
 
   return {
-    id: `bt_${Date.now()}`,
+    id: "bt_" + crypto.randomUUID(),
     strategyName: strategy.name,
     config,
     metrics: engineResult.metrics,
@@ -366,6 +379,46 @@ function buildBacktestResult(
     createdAt: new Date().toISOString(),
     warnings: [],
   };
+}
+
+/** Recompute the deterministic engine only. It never fetches or updates validation state. */
+export async function replayFrozenBacktest(manifest: BacktestReplayManifest): Promise<
+  | { result: BacktestResult; summary: string }
+  | { error: string; errorCode: "replay_build_mismatch" | "replay_dataset_mismatch" |
+      "replay_strategy_unavailable" | "replay_result_mismatch" }
+> {
+  if (manifest.buildDigest !== await backtestBuildDigest()) {
+    return {
+      error: "Exact replay requires the original runnable Gordon build.",
+      errorCode: "replay_build_mismatch",
+    };
+  }
+  const saved = getDatasetSnapshot(manifest.snapshotId);
+  if (!saved || saved.candleCount !== manifest.metadata.candleCount ||
+      saved.startTime !== manifest.metadata.startTime || saved.endTime !== manifest.metadata.endTime ||
+      backtestCandleDigest(saved.candles) !== manifest.candleDigest) {
+    return {
+      error: "Exact replay requires the original candles. The dataset is missing or does not match.",
+      errorCode: "replay_dataset_mismatch",
+    };
+  }
+  const resolved = instantiateBacktestStrategy(manifest.strategy);
+  if (!resolved.ok) {
+    return { error: resolved.error, errorCode: "replay_strategy_unavailable" };
+  }
+  const config = manifest.config;
+  const result = buildBacktestResult(resolved.strategy, config, runBacktest(
+    resolved.strategy,
+    saved.candles,
+    manifest.engineParams,
+  ), 0);
+  if (backtestResultDigest(result) !== manifest.resultDigest) {
+    return {
+      error: "Recomputed deterministic result differs from the original evidence.",
+      errorCode: "replay_result_mismatch",
+    };
+  }
+  return { result, summary: formatBacktestSummary(result) };
 }
 
 // ============================================================================
@@ -488,14 +541,7 @@ const ohlcSchema = z.object({
 // Run Backtest Tool
 // ============================================================================
 
-export const runBacktestTool = createTool({
-  id: "run_backtest",
-  description:
-    "Run a backtest for a strategy on historical data. Returns performance metrics " +
-    "including total return, win rate, Sharpe ratio, max drawdown, and individual trade details. " +
-    "Use when the user asks to 'backtest X strategy', 'test how X would perform', " +
-    "or 'simulate X strategy on historical data'.",
-  inputSchema: z.object({
+const runBacktestInputSchema = z.object({
     symbol: z.string().describe("Trading pair (e.g., 'BTCUSDT')"),
     strategyId: z.string().describe("Strategy ID (e.g., 'support_bounce')"),
     market: z
@@ -521,9 +567,179 @@ export const runBacktestTool = createTool({
       .positive()
       .optional()
       .describe("Window end in epoch milliseconds. Pair with startTime."),
-    initialCapital: z.number().default(10000).describe("Starting capital in USDT"),
-    commission: z.number().default(0.001).describe("Commission rate (0.001 = 0.1%)"),
-  }),
+    initialCapital: z.number().positive().default(10000).describe("Starting capital"),
+    commission: z.number().min(0).max(1).default(0.001).describe("Commission rate (0.001 = 0.1%)"),
+    fresh: z.boolean().optional().describe("For an explicit date range, bypass local historical caches."),
+  });
+
+export async function executeHistoricalBacktest(
+  { symbol, strategyId, market, timeframe, days, startTime, endTime, initialCapital, commission, fresh }: z.infer<typeof runBacktestInputSchema>,
+  execContext: MastraExecutionContext,
+  includeReplayEvidence = false,
+): Promise<{
+  result?: BacktestResult;
+  summary?: string;
+  formattedSummary?: string;
+  operatorReport?: ReturnType<typeof buildBacktestOperatorReport>;
+  savedResultId?: string;
+  validationStatus?: "passed" | "warning" | "failed";
+  validationScore?: number;
+  liveEligible?: boolean;
+  error?: string;
+  errorCode?: "strategy_not_found" | "unsupported_strategy";
+  replayManifest?: BacktestReplayManifest;
+}> {
+  const ctx = getGordonContext(execContext);
+
+  const resolved = await resolveBacktestStrategy(strategyId);
+  if (!resolved.ok) {
+    return { error: resolved.error, errorCode: resolved.code };
+  }
+  const { strategy, identity } = resolved;
+
+  try {
+    const executionStart = Date.now();
+    const realism = buildSimulationRealismProfile(ctx?.config);
+
+    // Calendar-bounded backtest takes precedence over days; if start/end are
+    // provided, fetch the range and recompute `days` for downstream metadata
+    // / config so they stay coherent.
+    const useDateRange = typeof startTime === "number" && typeof endTime === "number";
+    const effectiveDays = useDateRange
+      ? Math.max(1, Math.floor((endTime - startTime) / (24 * 60 * 60 * 1000)))
+      : days;
+
+    const { data: ohlcData, metadata } = await fetchHistoricalSeries(ctx, {
+      symbol,
+      timeframe,
+      market,
+      fresh,
+      ...(useDateRange ? { startTime, endTime } : { days }),
+    });
+
+    if (ohlcData.length < 100) {
+      return errors.insufficientData(metadata.symbol);
+    }
+
+    const backtestConfig = buildBacktestConfig(
+      strategyId,
+      metadata.symbol,
+      timeframe,
+      effectiveDays,
+      initialCapital,
+      commission,
+      realism,
+    );
+
+    const engineParams = buildEngineParams(initialCapital, commission, realism);
+
+    const engineResult = runBacktest(strategy, ohlcData, engineParams);
+    const enrichment = await enrichBacktestResult(engineResult);
+    const executionTime = Date.now() - executionStart;
+
+    const result = buildBacktestResult(strategy, backtestConfig, engineResult, executionTime);
+    const systematic = await processSystematicBacktest({
+      strategyId,
+      strategyName: strategy.name,
+      strategy,
+      candles: ohlcData,
+      backtestResult: result,
+      fetchMetadata: metadata,
+      config: ctx?.config,
+    });
+    result.systematic = {
+      datasetId: systematic.dataset.datasetId,
+      datasetSnapshotId: systematic.snapshot?.snapshotId,
+      validationId: systematic.validation.validationId,
+      researchExperimentId: systematic.experiment?.experimentId,
+      sourceId: metadata.sourceId,
+      sourceKind: metadata.sourceKind,
+      marketFamily: metadata.marketFamily,
+      quality: systematic.dataset.quality,
+      realism,
+    };
+
+    const saveResult = saveBacktestResult(result);
+    getAuditLogger(ctx?.userId || "system").success(
+      "SYSTEMATIC_VALIDATION",
+      {
+        strategyId,
+        symbol: metadata.symbol,
+        marketFamily: metadata.marketFamily,
+      },
+      {
+        metadata: {
+          validationStatus: systematic.validation.status,
+          validationScore: systematic.validation.score,
+          liveEligible: systematic.validation.liveEligible,
+          datasetId: systematic.dataset.datasetId,
+        },
+      },
+    );
+    const summary = [formatBacktestSummary(result), ...enrichment.summaryLines].join("\n");
+    const operatorReport = buildBacktestOperatorReport({
+      strategyName: strategy.name,
+      symbol: metadata.symbol,
+      timeframe,
+      days,
+      executionTime,
+      result,
+      validation: systematic.validation,
+      profile: systematic.profile,
+      biasDiagnostics: systematic.validation.biasDiagnostics,
+    });
+    const formattedSummary = formatOperatorReport(operatorReport);
+    let replayManifest: BacktestReplayManifest | undefined;
+    if (includeReplayEvidence && systematic.snapshot) {
+      try {
+        replayManifest = {
+          version: 1,
+          buildDigest: await backtestBuildDigest(),
+          strategy: identity,
+          config: backtestConfig,
+          realism,
+          engineParams,
+          metadata,
+          snapshotId: systematic.snapshot.snapshotId,
+          candleDigest: backtestCandleDigest(ohlcData),
+          resultDigest: backtestResultDigest(result),
+        };
+      } catch {
+        // A report still has exploratory value. Canonical output marks missing replay evidence.
+      }
+    }
+
+    return {
+      result,
+      summary,
+      formattedSummary,
+      operatorReport,
+      savedResultId: saveResult.id ?? result.id,
+      validationStatus: systematic.validation.status,
+      validationScore: systematic.validation.score,
+      liveEligible: systematic.validation.liveEligible,
+      replayManifest,
+    };
+  } catch (error) {
+    getAuditLogger(ctx?.userId || "system").failure(
+      "SYSTEMATIC_VALIDATION",
+      { strategyId, symbol, market },
+      error instanceof Error ? error.message : "Backtest execution failed",
+    );
+    return {
+      error: error instanceof Error ? error.message : "Backtest execution failed",
+    };
+  }
+}
+
+export const runBacktestTool = createTool({
+  id: "run_backtest",
+  description:
+    "Run a backtest for a strategy on historical data. Returns performance metrics " +
+    "including total return, win rate, Sharpe ratio, max drawdown, and individual trade details. " +
+    "Use when the user asks to 'backtest X strategy', 'test how X would perform', " +
+    "or 'simulate X strategy on historical data'.",
+  inputSchema: runBacktestInputSchema,
   outputSchema: z.object({
     result: backtestResultSchema.optional(),
     summary: z.string().optional(),
@@ -534,130 +750,11 @@ export const runBacktestTool = createTool({
     validationScore: z.number().optional(),
     liveEligible: z.boolean().optional(),
     error: z.string().optional(),
+    errorCode: z.enum(["strategy_not_found", "unsupported_strategy"]).optional(),
   }),
-  execute: async (
-    { symbol, strategyId, market, timeframe, days, startTime, endTime, initialCapital, commission },
-    execContext: MastraExecutionContext,
-  ) => {
-    const ctx = getGordonContext(execContext);
-
-    const strategy = strategyRegistry.get(strategyId as StrategyId);
-    if (!strategy) {
-      return errors.strategyNotFound(strategyId);
-    }
-
-    try {
-      const executionStart = Date.now();
-      const realism = buildSimulationRealismProfile(ctx?.config);
-
-      // Calendar-bounded backtest takes precedence over days; if start/end are
-      // provided, fetch the range and recompute `days` for downstream metadata
-      // / config so they stay coherent.
-      const useDateRange = typeof startTime === "number" && typeof endTime === "number";
-      const effectiveDays = useDateRange
-        ? Math.max(1, Math.floor((endTime - startTime) / (24 * 60 * 60 * 1000)))
-        : days;
-
-      const { data: ohlcData, metadata } = await fetchHistoricalSeries(ctx, {
-        symbol,
-        timeframe,
-        market,
-        ...(useDateRange ? { startTime, endTime } : { days }),
-      });
-
-      if (ohlcData.length < 100) {
-        return errors.insufficientData(metadata.symbol);
-      }
-
-      const backtestConfig = buildBacktestConfig(
-        strategyId,
-        metadata.symbol,
-        timeframe,
-        effectiveDays,
-        initialCapital,
-        commission,
-        realism,
-      );
-
-      const engineParams = buildEngineParams(initialCapital, commission, realism);
-
-      const engineResult = runBacktest(strategy, ohlcData, engineParams);
-      const enrichment = await enrichBacktestResult(engineResult);
-      const executionTime = Date.now() - executionStart;
-
-      const result = buildBacktestResult(strategy, backtestConfig, engineResult, executionTime);
-      const systematic = await processSystematicBacktest({
-        strategyId,
-        strategyName: strategy.name,
-        strategy,
-        candles: ohlcData,
-        backtestResult: result,
-        fetchMetadata: metadata,
-        config: ctx?.config,
-      });
-      result.systematic = {
-        datasetId: systematic.dataset.datasetId,
-        datasetSnapshotId: systematic.snapshot?.snapshotId,
-        validationId: systematic.validation.validationId,
-        researchExperimentId: systematic.experiment?.experimentId,
-        sourceId: metadata.sourceId,
-        sourceKind: metadata.sourceKind,
-        marketFamily: metadata.marketFamily,
-        quality: systematic.dataset.quality,
-        realism,
-      };
-
-      const saveResult = saveBacktestResult(result);
-      getAuditLogger(ctx?.userId || "system").success(
-        "SYSTEMATIC_VALIDATION",
-        {
-          strategyId,
-          symbol: metadata.symbol,
-          marketFamily: metadata.marketFamily,
-        },
-        {
-          metadata: {
-            validationStatus: systematic.validation.status,
-            validationScore: systematic.validation.score,
-            liveEligible: systematic.validation.liveEligible,
-            datasetId: systematic.dataset.datasetId,
-          },
-        },
-      );
-      const summary = [formatBacktestSummary(result), ...enrichment.summaryLines].join("\n");
-      const operatorReport = buildBacktestOperatorReport({
-        strategyName: strategy.name,
-        symbol: metadata.symbol,
-        timeframe,
-        days,
-        executionTime,
-        result,
-        validation: systematic.validation,
-        profile: systematic.profile,
-        biasDiagnostics: systematic.validation.biasDiagnostics,
-      });
-      const formattedSummary = formatOperatorReport(operatorReport);
-
-      return {
-        result,
-        summary,
-        formattedSummary,
-        operatorReport,
-        savedResultId: saveResult.id ?? result.id,
-        validationStatus: systematic.validation.status,
-        validationScore: systematic.validation.score,
-        liveEligible: systematic.validation.liveEligible,
-      };
-    } catch (error) {
-      getAuditLogger(ctx?.userId || "system").failure(
-        "SYSTEMATIC_VALIDATION",
-        { strategyId, symbol, market },
-        error instanceof Error ? error.message : "Backtest execution failed",
-      );
-      return {
-        error: error instanceof Error ? error.message : "Backtest execution failed",
-      };
-    }
+  execute: async (args, execContext) => {
+    const { replayManifest: _receipt, ...report } = await executeHistoricalBacktest(args, execContext);
+    return report;
   },
 });
 

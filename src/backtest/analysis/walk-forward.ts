@@ -6,10 +6,10 @@
  * and validates on out-of-sample test data.
  */
 
-import type { Strategy } from "../../strategies/types.ts";
 import type { OHLC, BacktestMetrics, ParameterSet, BacktestParams } from "../types.ts";
 import { DEFAULT_BACKTEST_PARAMS } from "../types.ts";
 import { runBacktest } from "../engine.ts";
+type WalkForwardStrategy = Parameters<typeof runBacktest>[0];
 import { createModuleLogger } from "../../infra/logger/index.ts";
 import {
   mean as statsMean,
@@ -250,7 +250,7 @@ export interface WalkForwardResult {
  * ```
  */
 export async function walkForwardTest(
-  strategy: Strategy,
+  strategy: WalkForwardStrategy,
   data: OHLC[],
   config: WalkForwardConfig,
 ): Promise<WalkForwardResult> {
@@ -481,7 +481,7 @@ export function computeOverfitRatio(
  * Optimize strategy parameters on training data.
  */
 function optimizeOnTrainData(
-  strategy: Strategy,
+  strategy: WalkForwardStrategy,
   trainData: OHLC[],
   parameterRanges: Record<string, number[]>,
   optimizeFor: keyof BacktestMetrics,
