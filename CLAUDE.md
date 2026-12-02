@@ -106,7 +106,20 @@ The harness scores recorded trajectories. The opt-in provider runner uses the or
 
 **CI gate (`scripts/dev/eval/eval-gate.ts` + `.github/workflows/eval-gate.yml`).** The default gate checks the generated catalog and committed fixtures without an LLM. For the opt-in judged leg, first run `bun run scripts/dev/eval/eval-capture.ts --dry-run --repeats 2` to see case coverage and the catalog digest. Use `--capture --variant LABEL --repeats 2 --output PATH` from a clean checkout for each independently captured paper arm. This calls the configured provider and writes a new format-2 file only after all attempts complete. Store it outside the checkout. Use `--verify PATH` for offline structure, coverage and hash verification, then set `GORDON_EVAL_BASELINE` and `GORDON_EVAL_CANDIDATE` and supply judge credentials. Every exact attempt must pass applicable process checks and every repeat must be judged without fallback. Legacy trajectory fixtures and injected synthetic capture tests cannot enter this leg.
 
-Capture pins the complete case definitions, the source revision, Bun runtime and lockfile, resolved model routes, selected runtime settings and local paper inputs. These are matched reruns. This gate does not establish comparability across different revisions or model routes, certify external endpoint versions, freeze responses from public market-data tools or attest to the provider's model identity. The case system prompt is judge context, not a replacement for the orchestrator's own prompt. Capture currently refuses multi-turn cases and rich-stream failures rather than scoring a partial transcript. It seals redacted answer text, observed tool names and outcomes, elapsed time and metered token counts. It does not record tool payloads or attest that the live memory store retrieved a specific record. The exported trace digest is an integrity check, not an external attestation. A prompt-drift guard (`generator/prompt-drift.test.ts`) cross-checks the generator's restated role prompts against the live `roles.ts` invariants.
+Capture pins the complete case definitions, the source revision, Bun runtime and lockfile, resolved model routes, selected runtime settings and local paper inputs. The gate requires identical harness pins unless an independent operator contract approves a distinct harness pin per arm. To compare two trusted revisions or profiles, run `--preflight --variant LABEL --repeats N` under each intended clean checkout and runtime profile. Preflight resolves local settings and pins without a model call. Before either capture, create a JSON contract with this layout, using the exact preflight values:
+
+```json
+{
+  "formatVersion": 1,
+  "shared": { "catalog": "<sha256>", "data": "<sha256>", "provider": "<sha256>", "repeats": 2 },
+  "baseline": { "variant": "base", "harness": "<sha256>" },
+  "candidate": { "variant": "candidate", "harness": "<sha256>" }
+}
+```
+
+Pin the SHA-256 of the file's raw bytes independently of either arm, then set `GORDON_EVAL_COMPARISON` and `GORDON_EVAL_COMPARISON_SHA256` for both captures and the judged gate. Keep the approved contract outside the checkouts. Swapping arms, changing the file bytes, or retroactively approving unbound cohorts is refused. The contract still requires identical case, local paper-data, provider and repeat pins. It does not certify external endpoint versions, freeze responses from public market-data tools or attest to the provider's model identity.
+
+The case system prompt is judge context, not a replacement for the orchestrator's own prompt. Capture currently refuses multi-turn cases and rich-stream failures rather than scoring a partial transcript. It seals redacted answer text, observed tool names and outcomes, elapsed time and metered token counts. It does not record tool payloads or attest that the live memory store retrieved a specific record. The exported trace digest is an integrity check, not an external attestation. A prompt-drift guard (`generator/prompt-drift.test.ts`) cross-checks the generator's restated role prompts against the live `roles.ts` invariants.
 
 ## Tool tier convention (MANDATORY for new tools)
 

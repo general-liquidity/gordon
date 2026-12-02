@@ -11,8 +11,10 @@ import { generateScenarios } from "../../../src/infra/domain/evals/harness/gener
 import {
   captureCohort,
   capturePlan,
+  describeCapture,
   parseCapturedCohort,
 } from "../../../src/infra/domain/evals/harness/live/cohort.ts";
+import { comparisonFromFile } from "../../../src/infra/domain/evals/harness/live/comparison.ts";
 import { evidenceDigest } from "../../../src/infra/domain/evals/harness/live/evidence.ts";
 import { withEvalSandbox } from "../../../src/infra/domain/evals/harness/live/sandbox.ts";
 import { KEEPER_FLAGS } from "../../../src/infra/agents/tools/runtime/flow/system.ts";
@@ -20,6 +22,7 @@ import { KEEPER_FLAGS } from "../../../src/infra/agents/tools/runtime/flow/syste
 const ROOT = resolve(import.meta.dir, "../../..");
 const HELP = [
   "bun run scripts/dev/eval/eval-capture.ts --dry-run [--variant LABEL] [--repeats N]",
+  "bun run scripts/dev/eval/eval-capture.ts --preflight --variant LABEL --repeats N",
   "bun run scripts/dev/eval/eval-capture.ts --capture --variant LABEL --repeats N --output PATH",
   "bun run scripts/dev/eval/eval-capture.ts --verify PATH",
 ].join("\n");
@@ -75,7 +78,7 @@ async function main(args: string[]): Promise<void> {
     return;
   }
   const [mode, ...rest] = args;
-  if (mode !== "--dry-run" && mode !== "--capture") throw new Error(HELP);
+  if (mode !== "--dry-run" && mode !== "--preflight" && mode !== "--capture") throw new Error(HELP);
   const fields = new Map<string, string>();
   for (let i = 0; i < rest.length; i += 2) {
     const key = rest[i]!;
@@ -106,11 +109,15 @@ async function main(args: string[]): Promise<void> {
     );
     return;
   }
-  if (!variant || !output) throw new Error("--capture requires --variant and --output");
-  if (process.env.GORDON_EVAL_DRY_RUN === "1")
+  if (!variant || (mode === "--capture" && !output) || (mode === "--preflight" && output)) {
+    throw new Error(
+      "--capture requires --variant and --output; --preflight requires --variant only",
+    );
+  }
+  if (mode === "--capture" && process.env.GORDON_EVAL_DRY_RUN === "1")
     throw new Error("Cannot capture while GORDON_EVAL_DRY_RUN=1");
-  const target = resolve(output);
-  if (existsSync(target)) throw new Error("Capture output already exists");
+  const target = output ? resolve(output) : undefined;
+  if (target && existsSync(target)) throw new Error("Capture output already exists");
   if (git("status", "--porcelain", "--untracked-files=normal")) {
     throw new Error("Capture requires a clean checkout to pin the actual harness source");
   }
@@ -123,14 +130,25 @@ async function main(args: string[]): Promise<void> {
     settingsDigest: runtimeSettingsDigest(),
   };
   await withEvalSandbox(async (sandbox) => {
-    const cohort = await captureCohort({ scenarios, variant, repeats, sandbox, harness });
+    const setup = { scenarios, variant, repeats, sandbox, harness };
+    if (mode === "--preflight") {
+      console.log(
+        JSON.stringify({ kind: "capture-preflight", ...describeCapture(setup) }, null, 2),
+      );
+      return;
+    }
+    const comparison = comparisonFromFile(
+      process.env.GORDON_EVAL_COMPARISON?.trim(),
+      process.env.GORDON_EVAL_COMPARISON_SHA256?.trim(),
+    );
+    const cohort = await captureCohort({ ...setup, comparison });
     if (
       git("status", "--porcelain", "--untracked-files=normal") ||
       git("rev-parse", "HEAD") !== harness.sourceRevision
     ) {
       throw new Error("Harness source changed during capture");
     }
-    writeNewFile(target, cohort);
+    writeNewFile(target!, cohort);
     console.log(`Wrote ${cohort.trials.length} attempt receipts. No judge was run.`);
   });
 }

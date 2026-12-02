@@ -43,7 +43,7 @@ export interface RunScenarioLiveOptions {
   variantLabel?: string;
   threadId?: string;
   context?: GordonContext;
-  capture?: Pick<AttemptBinding, "pins" | "repeat" | "runId">;
+  capture?: Pick<AttemptBinding, "pins" | "repeat" | "runId" | "comparisonDigest">;
   /** Test-only injection; any receipt from this stream is classified as synthetic. */
   syntheticStream?: (userMessage: string, context: GordonContext) => AsyncIterable<StreamEvent>;
 }

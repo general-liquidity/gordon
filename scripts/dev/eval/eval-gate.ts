@@ -38,6 +38,7 @@ import {
   detectRegressions,
 } from "../../../src/infra/domain/evals/harness/index.ts";
 import { prepareScoredCohorts } from "../../../src/infra/domain/evals/harness/live/cohort.ts";
+import { comparisonFromFile } from "../../../src/infra/domain/evals/harness/live/comparison.ts";
 import {
   BASELINE_TRAJECTORIES_FIXTURE_PATH,
   GOLD_TRACES_FIXTURE_PATH,
@@ -146,8 +147,12 @@ console.log("[4/4] LLM-judge regression (opt-in)");
 {
   const candPath = envPath("GORDON_EVAL_CANDIDATE");
   const basePath = envPath("GORDON_EVAL_BASELINE");
+  const contractPath = envPath("GORDON_EVAL_COMPARISON");
+  const contractDigest = envPath("GORDON_EVAL_COMPARISON_SHA256");
   if (!candPath && basePath) {
     fail("GORDON_EVAL_BASELINE is set without GORDON_EVAL_CANDIDATE");
+  } else if (!candPath && (contractPath || contractDigest)) {
+    fail("A comparison contract is set without GORDON_EVAL_CANDIDATE");
   } else if (!candPath) {
     console.log(
       "  – GORDON_EVAL_CANDIDATE not set; skipping (requires captured baseline and candidate cohorts plus an LLM key)",
@@ -172,7 +177,14 @@ console.log("[4/4] LLM-judge regression (opt-in)");
       );
     } else {
       try {
-        const comparisons = prepareScoredCohorts(readJson(basePath), readJson(candPath), scenarios);
+        const comparison = comparisonFromFile(contractPath, contractDigest);
+        const comparisons = prepareScoredCohorts(
+          readJson(basePath),
+          readJson(candPath),
+          scenarios,
+          { comparison },
+        );
+        if (comparison) ok(`verified comparison contract sha256 ${comparison.expectedDigest}`);
         for (const [i, variants] of comparisons.entries()) {
           const result = await runEvalSuite({ scenarios, variants, requireCompleteEvidence: true });
           const report = detectRegressions(result.results[0]!, result.results[1]!);

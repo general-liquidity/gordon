@@ -1,5 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { AuditChain } from "../../../../../core/audit/chain.ts";
 import type { StreamEvent } from "../../../../agents/orchestrator/types.ts";
 import { buildMockJudgeClient, runEvalSuite } from "../index.ts";
@@ -8,10 +8,12 @@ import {
   type CapturedCohort,
   captureCohort,
   capturePlan,
+  describeCapture,
   parseCapturedCohort,
   prepareScoredCohorts,
 } from "./cohort.ts";
 import { collectEvalStream } from "./capture.ts";
+import type { TrustedComparisonInput } from "./comparison.ts";
 import { withEvalSandbox } from "./sandbox.ts";
 
 const first: EvalScenario = {
@@ -43,7 +45,12 @@ async function* events(...values: StreamEvent[]) {
   yield* values;
 }
 
-function capture(variant: string, omitCallAt = -1): Promise<CapturedCohort> {
+function capture(
+  variant: string,
+  omitCallAt = -1,
+  profile = harness,
+  comparison?: TrustedComparisonInput,
+): Promise<CapturedCohort> {
   let invocation = 0;
   return withEvalSandbox((sandbox) =>
     captureCohort({
@@ -51,7 +58,8 @@ function capture(variant: string, omitCallAt = -1): Promise<CapturedCohort> {
       variant,
       repeats: 2,
       sandbox,
-      harness,
+      harness: profile,
+      comparison,
       syntheticStream: () => {
         const index = invocation++;
         if (index % 2 !== 0 || index === omitCallAt) return events(observed);
@@ -71,6 +79,81 @@ function capture(variant: string, omitCallAt = -1): Promise<CapturedCohort> {
 }
 
 describe("bound captured cohorts", () => {
+  it("only accepts different verified harnesses under the separately approved, pre-bound contract", async () => {
+    const candidateHarness = { ...harness, sourceRevision: "4".repeat(40) };
+    const [basePins, candidatePins] = await withEvalSandbox((sandbox) =>
+      [harness, candidateHarness].map(
+        (profile, index) =>
+          describeCapture({
+            scenarios: cases,
+            variant: index === 0 ? "base" : "candidate",
+            repeats: 2,
+            sandbox,
+            harness: profile,
+            syntheticStream: () => {
+              throw new Error("Preflight must never open the stream");
+            },
+          }).pins,
+      ),
+    );
+    const shared = {
+      catalog: basePins!.catalog,
+      data: basePins!.data,
+      provider: basePins!.provider,
+      repeats: 2,
+    };
+    const contract = {
+      formatVersion: 1,
+      shared,
+      baseline: { variant: "base", harness: basePins!.harness },
+      candidate: { variant: "candidate", harness: candidatePins!.harness },
+    };
+    const approve = (value: unknown) => {
+      const bytes = Buffer.from(JSON.stringify(value));
+      return { bytes, expectedDigest: createHash("sha256").update(bytes).digest("hex") };
+    };
+    const comparison = approve(contract);
+    const baseUnbound = await capture("base");
+    const candidateUnbound = await capture("candidate", -1, candidateHarness);
+    expect(() =>
+      prepareScoredCohorts(baseUnbound, candidateUnbound, cases, { allowSynthetic: true }),
+    ).toThrow("Different harness digests");
+    expect(() =>
+      prepareScoredCohorts(baseUnbound, candidateUnbound, cases, {
+        allowSynthetic: true,
+        comparison,
+      }),
+    ).toThrow("must be captured against");
+
+    await expect(capture("candidate", -1, harness, comparison)).rejects.toThrow("Observed harness");
+    const base = await capture("base", -1, harness, comparison);
+    const candidate = await capture("candidate", -1, candidateHarness, comparison);
+    const options = { allowSynthetic: true, comparison };
+    expect(base.pins.harness).not.toBe(candidate.pins.harness);
+    expect(base.trials.map(({ binding }) => binding.comparisonDigest)).toEqual(
+      Array(4).fill(comparison.expectedDigest),
+    );
+    expect(prepareScoredCohorts(base, candidate, cases, options)).toHaveLength(2);
+    expect(() => prepareScoredCohorts(base, candidate, cases, { allowSynthetic: true })).toThrow(
+      "independently pinned",
+    );
+    expect(() => prepareScoredCohorts(candidate, base, cases, options)).toThrow(
+      "comparison contract for baseline",
+    );
+    expect(() =>
+      prepareScoredCohorts(base, candidate, cases, {
+        ...options,
+        comparison: { ...comparison, bytes: Buffer.concat([comparison.bytes, Buffer.from(" ")]) },
+      }),
+    ).toThrow("do not match the operator-pinned SHA-256");
+    expect(() =>
+      prepareScoredCohorts(base, candidate, cases, {
+        ...options,
+        comparison: approve({ ...contract, shared: { ...shared, provider: "5".repeat(64) } }),
+      }),
+    ).toThrow("catalog, data, provider or repeats differ");
+  });
+
   it("round-trips persisted exact receipts and repeated slots even with identical prompts", async () => {
     const base = await capture("base");
     const cand = await capture("candidate");

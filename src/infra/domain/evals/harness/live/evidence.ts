@@ -52,6 +52,7 @@ export const attemptBindingSchema = z
     attemptId: z.string().uuid(),
     threadId: z.string().uuid(),
     configDigest: digest,
+    comparisonDigest: digest.optional(),
     pins: capturePinsSchema,
   })
   .strict();

@@ -17,6 +17,11 @@ import {
 } from "./evidence.ts";
 import { runScenarioLive, type RunScenarioLiveOptions } from "./runner.ts";
 import { buildPaperContext, type EvalSandbox } from "./sandbox.ts";
+import {
+  readComparisonContract,
+  verifyComparisonArm,
+  type TrustedComparisonInput,
+} from "./comparison.ts";
 
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 
@@ -59,6 +64,7 @@ export const capturedCohortSchema = z
     source: z.enum(["orchestrator", "synthetic"]),
     repeats: repeatSchema,
     pins: capturePinsSchema,
+    comparisonDigest: hash.optional(),
     environment: captureEnvironmentSchema,
     trials: z.array(capturedTrialSchema),
   })
@@ -110,14 +116,17 @@ export function capturePlan(
   };
 }
 
-export async function captureCohort(input: {
+type CaptureSetup = {
   scenarios: ReadonlyArray<EvalScenario>;
   variant: string;
   repeats: number;
   sandbox: EvalSandbox;
   harness: CapturedCohort["environment"]["harness"];
   syntheticStream?: RunScenarioLiveOptions["syntheticStream"];
-}): Promise<CapturedCohort> {
+  comparison?: TrustedComparisonInput;
+};
+
+function prepareCapture(input: CaptureSetup) {
   const { scenarios, variant, repeats, sandbox } = input;
   capturePlan(scenarios, variant, repeats);
   if (!sandbox.isActive || sandbox.isDryRun)
@@ -149,6 +158,20 @@ export async function captureCohort(input: {
     },
   });
   const pins = pinsFor(environment, scenarios);
+  const comparison = input.comparison && readComparisonContract(input.comparison);
+  if (comparison) verifyComparisonArm(comparison.contract, { variant, repeats, pins });
+  return { context, environment, pins, comparisonDigest: comparison?.digest };
+}
+
+/** Resolve the same local pins as capture without opening a provider stream. */
+export function describeCapture(input: CaptureSetup) {
+  const { environment, pins } = prepareCapture(input);
+  return { variant: input.variant, repeats: input.repeats, environment, pins };
+}
+
+export async function captureCohort(input: CaptureSetup): Promise<CapturedCohort> {
+  const { scenarios, variant, repeats, sandbox } = input;
+  const { context, environment, pins, comparisonDigest } = prepareCapture(input);
   const runId = randomUUID();
   const trials: CapturedTrial[] = [];
   for (let repeat = 1; repeat <= repeats; repeat++) {
@@ -159,7 +182,7 @@ export async function captureCohort(input: {
         dryRun: false,
         variantLabel: variant,
         threadId: randomUUID(),
-        capture: { pins, runId, repeat },
+        capture: { pins, runId, repeat, comparisonDigest },
         syntheticStream: input.syntheticStream,
       });
       if (!capturedTrial) throw new Error("Capture returned no exact attempt receipt");
@@ -174,6 +197,7 @@ export async function captureCohort(input: {
       variant,
       repeats,
       pins,
+      comparisonDigest,
       environment,
       trials,
     },
@@ -209,6 +233,7 @@ export function parseCapturedCohort(
       binding.source !== cohort.source ||
       binding.caseDigest !== evidenceDigest(scenario) ||
       binding.configDigest !== cohort.environment.configDigest ||
+      binding.comparisonDigest !== cohort.comparisonDigest ||
       evidenceDigest(binding.pins) !== evidenceDigest(cohort.pins)
     ) {
       throw new Error(`Invalid or duplicated capture slot ${slot}`);
@@ -245,6 +270,7 @@ function variantTrial(
       threadId: binding.threadId,
       traceId: trace.trace_id,
       traceDigest,
+      ...(cohort.comparisonDigest && { comparisonDigest: cohort.comparisonDigest }),
     },
     cost: {
       latencyMs: answer.latencyMs,
@@ -257,7 +283,7 @@ export function prepareScoredCohorts(
   base: unknown,
   candidate: unknown,
   scenarios: ReadonlyArray<EvalScenario>,
-  options: { allowSynthetic?: boolean } = {},
+  options: { allowSynthetic?: boolean; comparison?: TrustedComparisonInput } = {},
 ): RunVariantInput[][] {
   const cohorts = [parseCapturedCohort(base, scenarios), parseCapturedCohort(candidate, scenarios)];
   const [a, b] = cohorts as [CapturedCohort, CapturedCohort];
@@ -267,9 +293,30 @@ export function prepareScoredCohorts(
     a.repeats !== b.repeats ||
     a.source !== b.source ||
     (!options.allowSynthetic && a.source !== "orchestrator") ||
-    evidenceDigest(a.pins) !== evidenceDigest(b.pins)
+    a.pins.catalog !== b.pins.catalog ||
+    a.pins.data !== b.pins.data ||
+    a.pins.provider !== b.pins.provider
   ) {
     throw new Error("Scoring requires two distinct runs with matching capture pins and repeats");
+  }
+  if (options.comparison) {
+    const { contract, digest } = readComparisonContract(options.comparison);
+    verifyComparisonArm(contract, a, "baseline");
+    verifyComparisonArm(contract, b, "candidate");
+    if (a.comparisonDigest !== digest || b.comparisonDigest !== digest) {
+      throw new Error(
+        "Both cohorts must be captured against the operator-approved comparison contract",
+      );
+    }
+  } else {
+    if (a.comparisonDigest || b.comparisonDigest) {
+      throw new Error(
+        "Contract-bound cohorts require the independently pinned comparison contract",
+      );
+    }
+    if (a.pins.harness !== b.pins.harness) {
+      throw new Error("Different harness digests require a predeclared comparison contract");
+    }
   }
   const comparisons: RunVariantInput[][] = Array.from({ length: a.repeats }, () => []);
   const identities = new Set<string>([a.runId, b.runId]);
