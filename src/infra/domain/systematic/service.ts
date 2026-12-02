@@ -451,7 +451,7 @@ export function buildBiasDiagnostics(params: {
   };
 }
 
-function buildValidationGates(params: {
+export function buildValidationGates(params: {
   config?: GordonConfig;
   quality: DatasetQualityReport;
   metrics: BacktestMetrics;
@@ -465,14 +465,24 @@ function buildValidationGates(params: {
   const sharpeScore = clamp(((params.metrics.sharpeRatio + 0.5) / 2.5) * 100, 0, 100);
   const drawdownScore = clamp(100 - params.metrics.maxDrawdown * 2.5, 0, 100);
   const tradeScore = clamp((params.metrics.totalTrades / minTrades) * 100, 0, 100);
-  const walkForwardScore = params.walkForward?.stability.robustnessScore ?? 50;
-  const monteCarloScore = params.monteCarlo?.robustness.score ?? 50;
+  const walkForwardScore = params.walkForward?.stability.robustnessScore ?? 0;
+  const monteCarloScore = params.monteCarlo?.robustness.score ?? 0;
   const overfittingScore = params.overfittingScore
     ? clamp(100 - (params.overfittingScore.overfitScore - 1) * 35, 0, 100)
-    : 60;
-  const biasScore = params.biasDiagnostics?.score ?? 50;
+    : 0;
+  const biasScore = params.biasDiagnostics?.score ?? 0;
+  const availability: Record<string, boolean> = {
+    dataset_quality: Number.isFinite(qualityScore),
+    minimum_trades: Number.isFinite(params.metrics.totalTrades),
+    risk_adjusted_return: Number.isFinite(params.metrics.sharpeRatio),
+    drawdown_control: Number.isFinite(params.metrics.maxDrawdown),
+    walk_forward: Boolean(params.walkForward?.windows.length),
+    monte_carlo: Boolean(params.monteCarlo),
+    overfitting: Boolean(params.overfittingScore),
+    bias_diagnostics: Boolean(params.biasDiagnostics?.checks.length),
+  };
 
-  return [
+  const gates = [
     {
       name: "dataset_quality",
       passed: qualityScore >= 70,
@@ -500,7 +510,7 @@ function buildValidationGates(params: {
     {
       name: "walk_forward",
       passed:
-        !params.walkForward ||
+        !!params.walkForward &&
         !["poor", "unreliable"].includes(params.walkForward.stability.verdict),
       score: walkForwardScore,
       detail: params.walkForward
@@ -510,7 +520,7 @@ function buildValidationGates(params: {
     {
       name: "monte_carlo",
       passed:
-        !params.monteCarlo ||
+        !!params.monteCarlo &&
         !["poor", "unreliable"].includes(params.monteCarlo.robustness.verdict),
       score: monteCarloScore,
       detail: params.monteCarlo
@@ -519,7 +529,7 @@ function buildValidationGates(params: {
     },
     {
       name: "overfitting",
-      passed: !params.overfittingScore?.isLikelyOverfit,
+      passed: !!params.overfittingScore && !params.overfittingScore.isLikelyOverfit,
       score: overfittingScore,
       detail: params.overfittingScore
         ? `Overfit score ${params.overfittingScore.overfitScore.toFixed(2)} (${params.overfittingScore.severity}).`
@@ -527,16 +537,26 @@ function buildValidationGates(params: {
     },
     {
       name: "bias_diagnostics",
-      passed: params.biasDiagnostics?.status !== "failed",
+      passed: !!params.biasDiagnostics && params.biasDiagnostics.status !== "failed",
       score: biasScore,
       detail: params.biasDiagnostics
         ? `Bias diagnostics ${params.biasDiagnostics.status} with ${params.biasDiagnostics.blockerCount} blocker(s) and ${params.biasDiagnostics.warningCount} warning(s).`
         : "Bias diagnostics skipped.",
     },
   ];
+  return gates.map((gate) => {
+    const available = availability[gate.name] && Number.isFinite(gate.score);
+    return {
+      ...gate,
+      passed: Boolean(available && gate.passed),
+      score: available ? gate.score : 0,
+      outcome: !available ? "unavailable" : gate.passed ? "pass" : "fail",
+      role: "required",
+    };
+  });
 }
 
-function computeValidationSummary(params: {
+export function computeValidationSummary(params: {
   strategyId: string;
   strategyName: string;
   marketFamily: MarketFamily;
@@ -568,22 +588,19 @@ function computeValidationSummary(params: {
 
   const score = gates.reduce((sum, gate) => sum + gate.score, 0) / gates.length;
   const minValidationScore = params.config?.systematic?.minValidationScore ?? 60;
-  const passedCount = gates.filter((gate) => gate.passed).length;
-  const hasHardFailure = gates.some(
-    (gate) =>
-      ["minimum_trades", "dataset_quality", "risk_adjusted_return", "bias_diagnostics"].includes(
-        gate.name,
-      ) && !gate.passed,
-  );
+  const required = gates.filter((gate) => gate.role === "required");
+  const allMeasurementsPass =
+    required.length > 0 && required.every((gate) => gate.outcome === "pass");
+  const hasHardFailure = required.some((gate) => gate.outcome === "fail");
 
   const status = hasHardFailure
     ? "failed"
-    : score >= minValidationScore && passedCount === gates.length
+    : score >= minValidationScore && allMeasurementsPass
       ? "passed"
       : "warning";
 
   const liveEligible =
-    !hasHardFailure && score >= minValidationScore && passedCount >= gates.length - 1;
+    status === "passed" && Boolean(params.datasetSnapshotId && params.backtestResultId);
 
   return {
     validationId: uuidv4(),

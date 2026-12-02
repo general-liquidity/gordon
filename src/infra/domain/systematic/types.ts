@@ -60,6 +60,8 @@ export interface DatasetSnapshotRecord {
 export interface ValidationGateResult {
   name: string;
   passed: boolean;
+  outcome?: "pass" | "fail" | "unavailable";
+  role?: "required" | "advisory";
   score: number;
   detail: string;
 }
