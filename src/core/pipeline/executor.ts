@@ -13,6 +13,7 @@
 
 import type { Exchange, Order, OrderParams, OCOOrderParams } from "../../infra/exchange/index.ts";
 import { validatePlan } from "./validator.ts";
+import { planRoutingError } from "./plan-routing.ts";
 import {
   createTrade,
   updateTrade,
@@ -348,6 +349,9 @@ export async function executePlan(
   userId: string = "system",
 ): Promise<ExecutionResult> {
   const placedOrders: PlacedOrder[] = [];
+
+  const routingError = planRoutingError(plan);
+  if (routingError) return { success: false, error: routingError, orders: [] };
 
   logger.info("Executing plan", { planId: plan.id, symbol: plan.symbol });
 

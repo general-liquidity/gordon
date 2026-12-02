@@ -64,6 +64,7 @@ import {
   PAPER_CALIBRATION_2026,
 } from "../../../../core/alpha/signal-half-life.ts";
 import { requireLiveConsent } from "../../../safety/consent.ts";
+import { planRoutingError } from "../../../../core/pipeline/plan-routing.ts";
 import {
   classifyCancellationExposure,
   inspectCancellationMarket,
@@ -313,7 +314,7 @@ export const createPlanTool = createTool({
       .enum(["maker_first", "any"])
       .optional()
       .describe(
-        "Routing preference. 'maker_first' (default) requires explicit review of a market entry. 'any' permits either order style, subject to normal verification and consent. A limit price alone does not guarantee a maker fill.",
+        "Entry routing. 'maker_first' (default) requires a limit order. 'any' permits either order style, subject to verification and consent. A limit price does not guarantee a maker fill.",
       ),
     mentalState: z
       .object({
@@ -409,9 +410,7 @@ export const createPlanTool = createTool({
         stopLoss: { price: args.stopLossPrice },
         takeProfit: args.takeProfitPrice ? [{ price: args.takeProfitPrice, percentToSell: 1 }] : [],
         reasoning: args.rationale,
-        // Default maker_first so operators get the +1.12% maker edge by
-        // default. Explicit "any" lets the LLM signal that the operator
-        // wants taker behavior without further gating.
+        // Default to a limit entry policy; this does not guarantee maker fees.
         routingPolicy: args.routingPolicy ?? "maker_first",
         ...(args.mentalState && { mentalState: args.mentalState }),
         synthesisManifest,
@@ -649,16 +648,9 @@ export const verifyPlanTool = createTool({
     const approved = result.approved === true;
     const warnings = [...(result.warnings ?? [])];
 
-    // Maker-first routing check: surface a violation when policy is
-    // maker_first AND entry.type is market. Operator must approve_plan
-    // with overrideVerifyVerdict=true to accept the taker tax.
-    const planRoutingPolicy =
-      (plan as { routingPolicy?: "maker_first" | "any" }).routingPolicy ?? "maker_first";
-    const routingConflict = planRoutingPolicy === "maker_first" && plan.entry.type === "market";
+    const routingConflict = planRoutingError(plan);
     if (routingConflict) {
-      warnings.push(
-        "ROUTING_VIOLATION: a market entry does not meet the maker-first preference. Use a limit entry or obtain explicit operator review of the market entry.",
-      );
+      warnings.push(`ROUTING_VIOLATION: ${routingConflict}`);
     }
 
     // Source-chain check: did this session actually fetch data for the
@@ -694,14 +686,14 @@ export const verifyPlanTool = createTool({
 
     const { verdict, riskTier } = resolveVerifyVerdict({
       hasError: Boolean(result.error),
-      approved,
+      approved: approved && !routingConflict,
       reasonCount: warnings.length,
     });
 
     const baseSummary =
       result.reason ??
       result.error ??
-      (routingConflict ? "Routing-policy conflict — see warnings." : "Verify complete.");
+      routingConflict ?? "Verify complete.";
 
     return {
       planId: args.planId,

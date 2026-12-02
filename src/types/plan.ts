@@ -92,14 +92,11 @@ export const PlanSchema = z.object({
   reasoning: z.string(),
 
   /**
-   * Order routing policy. `maker_first` (default) keeps Gordon on the
-   * passive side of the spread — fills wait, but the operator captures
-   * the maker rebate / avoids the taker tax (Becker's 72.1M-trade
-   * empirical edge: makers +1.12% vs takers −1.12%). `any` allows
-   * crossing the spread without operator override. Enforced inside
-   * verify_plan / execute_plan: a maker_first plan with entry.type=
-   * "market" surfaces as a verify_plan violation that must be
-   * acknowledged explicitly before approve_plan succeeds.
+   * Plan entry routing. `maker_first` (including legacy unset values)
+   * requires a limit entry. A normal limit may still take liquidity;
+   * this is neither a post-only promise nor a fee guarantee. `any`
+   * permits a market or limit entry subject to safety gates. Exit
+   * protection is not constrained by an entry routing preference.
    */
   routingPolicy: z.enum(["maker_first", "any"]).optional(),
 

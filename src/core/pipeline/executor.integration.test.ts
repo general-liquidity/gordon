@@ -89,6 +89,21 @@ describe("executePlan integration guards", () => {
     expect(result.error).toContain("strict");
   });
 
+  it("refuses a legacy or explicit maker-first market entry before contacting the adapter", async () => {
+    let adapterCalls = 0;
+    const client = {
+      exchangeId: "fixture",
+      getAccountInfo: async () => { adapterCalls++; throw new Error("must not reach adapter"); },
+    } as unknown as Exchange;
+    for (const routingPolicy of [undefined, "maker_first"] as const) {
+      const plan = { ...makePlan(), routingPolicy, entry: { type: "market" as const, price: null } };
+      const result = await executePlan(client, plan, makeConfig("auto"), portfolio);
+      expect(result.success).toBe(false);
+      expect(result.error).toContain("requires a limit entry");
+    }
+    expect(adapterCalls).toBe(0);
+  });
+
   it("blocks when kill switch is tripped", async () => {
     tripKillSwitch({ scope: "firm" }, "halt");
     const result = await executePlan(mockExchange(), makePlan(), makeConfig("auto"), portfolio);
@@ -240,6 +255,7 @@ describe("executePlan integration guards", () => {
       const plan = {
         ...makePlan(),
         id: `plan-${entryType}-ack`,
+        routingPolicy: entryType === "market" ? "any" as const : "maker_first" as const,
         entry:
           entryType === "market"
             ? { type: "market" as const, price: null }
@@ -307,6 +323,7 @@ describe("executePlan integration guards", () => {
     const draft = {
       ...makePlan(),
       id: "plan-confirmed-fill",
+      routingPolicy: "any" as const,
       entry: { type: "market" as const, price: null },
     };
     const { id: _id, createdAt: _createdAt, ...persistable } = draft;
