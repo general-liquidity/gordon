@@ -11,6 +11,7 @@ import { getSandboxOverride } from "../../infra/runtime/sandboxOverride.ts";
 import type { LLMClient } from "../../infra/ai/llm/index.ts";
 import type { GordonContext } from "../../infra/agents/types.ts";
 import type { BrokerAdapter } from "../../infra/broker/types.ts";
+import { recoveryAccountRef } from "../../runtime/session/RuntimeRecovery.ts";
 
 const logger = createModuleLogger("gateway-context");
 
@@ -51,6 +52,13 @@ export class GatewayContextResolver {
 
   invalidate(): void {
     this.cache = null;
+  }
+
+  /** For read-only operator views; never starts authentication, network calls, or a model. */
+  peekRecoveryAccountRef(): string | undefined {
+    return this.cache && Date.now() - this.cache.updatedAt < this.ttlMs
+      ? recoveryAccountRef(this.cache)
+      : undefined;
   }
 
   private async resolveClients(config: Awaited<ReturnType<typeof loadConfig>>): Promise<{

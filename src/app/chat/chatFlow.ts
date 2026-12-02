@@ -15,6 +15,12 @@ function formatApprovalTimestamp(value: string): string {
 }
 
 function formatApprovalTicketContent(approval: RuntimeApprovalRequest, shortId: string): string {
+  if (approval.toolName === "approve_plan") {
+    return [
+      `Review this plan's exact verification in the approval dialog or with \`/approval-review ${shortId}\`.`,
+      "Plan approval is one-shot. It does not submit an order or arm the venue.",
+    ].join("\n");
+  }
   const detailParts = [
     approval.permissionScope ? `Scope \`${approval.permissionScope}\`` : null,
     approval.riskClass ? `Risk \`${approval.riskClass}\`` : null,

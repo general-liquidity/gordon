@@ -21,6 +21,7 @@ import type { ToolRegistry } from "../tools/ToolRegistry.ts";
 import type { ScratchpadStore } from "../workers/ScratchpadStore.ts";
 import type { WorkerRegistry } from "../workers/WorkerRegistry.ts";
 import type { PermissionEngine } from "../permissions/PermissionEngine.ts";
+import { recoveryAccountRef } from "../session/RuntimeRecovery.ts";
 
 export interface QueryRuntimeDeps {
   resolveContext: (options: RuntimeResolveContextOptions) => Promise<GordonContext>;
@@ -116,7 +117,8 @@ export class QueryRuntime {
       ...this.deps.runtimeStore.getState().permissionScopes,
       runtimeQueryTool.permissionScope,
     ]);
-    const turnId = this.deps.runtimeStore.startStream({ session, userMessage }).stream.turnId;
+    const accountRef = recoveryAccountRef(context);
+    const turnId = this.deps.runtimeStore.startStream({ session, userMessage, recoveryAccountRef: accountRef }).stream.turnId;
     this.deps.transcriptStore.append({
       role: "user",
       content: userMessage,
@@ -124,6 +126,7 @@ export class QueryRuntime {
         threadId: session.threadId,
         resourceId: session.resourceId,
         turnId,
+        recoveryAccountRef: accountRef,
         uiVariant: "user",
       },
     });
@@ -158,6 +161,7 @@ export class QueryRuntime {
                 threadId: session.threadId,
                 resourceId: session.resourceId,
                 turnId,
+                recoveryAccountRef: accountRef,
                 activeAgent: this.deps.runtimeStore.getState().stream.activeAgent,
                 uiVariant: "gordon",
               },
@@ -453,6 +457,7 @@ export class QueryRuntime {
               threadId: session.threadId,
               resourceId: session.resourceId,
               turnId: this.deps.runtimeStore.getState().stream.turnId,
+              recoveryAccountRef: this.deps.runtimeStore.getState().stream.recoveryAccountRef,
               toolSpec: tool,
               uiVariant: "tool",
             },
@@ -464,7 +469,7 @@ export class QueryRuntime {
         break;
       case "error":
       case "cancelled":
-        this.deps.runtimeStore.failStream(event.error ?? "Stream failed");
+        this.deps.runtimeStore.failStream(event.error ?? "Stream failed", event.type);
         break;
       default:
         this.deps.runtimeStore.markToolEvent(event.type);

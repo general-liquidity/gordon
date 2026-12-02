@@ -29,6 +29,7 @@ import type { Message } from "../components/messages/MessageBubble.tsx";
 import type { ProgressNode } from "../components/status/AgentProgress.tsx";
 import type { ApprovalRequest } from "../components/dialogs/ApprovalDialog.tsx";
 import { getRuntimeApprovalShortId } from "../../app/runtime/runtimeApprovalId.ts";
+import { planReviewRefusal } from "../../app/presenters/PlanApprovalPresenter.ts";
 import { subscribeToEvents } from "./eventSubscriptions.js";
 import type { Action, TuiNotification } from "../state/types.js";
 import { appendNotificationCapped } from "../state/notificationRetention.ts";
@@ -80,11 +81,12 @@ const tuiContextResolver = new GatewayContextResolver();
 
 // Register this resolver's invalidator so refreshRuntimeCredentials (which
 // lives in infra/runtime to avoid a TUI ↔ app circular import) can fire it.
-registerContextInvalidator(() => tuiContextResolver.invalidate());
+registerContextInvalidator(invalidateTuiContext);
 
 export function invalidateTuiContext(): void {
   tuiContextResolver.invalidate();
   equityCache = null;
+  activeRuntime?.expireTransientApprovals("The venue connection changed. Request fresh approval.");
 }
 
 let equityCache: { value: number | null; at: number } | null = null;
@@ -244,7 +246,8 @@ export async function initializeRuntime(setState: StateUpdater): Promise<Session
   activeRuntime.subscribe((state) => {
     setState((prev: any) => {
       const pendingApprovals: ApprovalRequest[] = state.approvals.pending.map((approval) => {
-        const mapped = mapApproval(approval);
+        const mapped = mapApproval(approval, activeRuntime);
+        if (mapped.toolName === "approve_plan") return mapped;
         const enriched = (prev.pendingApprovals as ApprovalRequest[] | undefined)?.find(
           (p) => p.id === mapped.id,
         );
@@ -320,6 +323,10 @@ export async function initializeRuntime(setState: StateUpdater): Promise<Session
     sessionId: runtimeState.session.resourceId ?? runtimeState.session.sessionId ?? null,
     threadId: runtimeState.session.threadId ?? null,
   }));
+  const recoveryAccount = session && !session.isNewSession ? tuiContextResolver.peekRecoveryAccountRef() : undefined;
+  if (recoveryAccount && activeRuntime.getRecoveryView(recoveryAccount).status === "interrupted") {
+    addMessage(setState, "system", "This conversation has an interrupted checkpoint. Use /recovery to review the recorded evidence.");
+  }
 
   resetTurnSummaries();
 
@@ -494,7 +501,10 @@ async function handleMenuCommand(
   // Try each handler group in order; first match wins
   if (await handleSessionMenuCommand(resolved, args, setState, runtime)) return;
   if (await handleThreadMenuCommand(resolved, args, setState, runtime)) return;
-  if (await handleRuntimeMenuCommand(resolved, args, setState, runtime)) return;
+  if (await handleRuntimeMenuCommand(
+    resolved, args, setState, runtime,
+    resolved === "recovery" ? tuiContextResolver.peekRecoveryAccountRef() : undefined,
+  )) return;
   if (handleWorkspaceMenuCommand(resolved, args, setState)) return;
   if (handleUIMenuCommand(resolved, args, setState)) return;
   if (await handleSystemMenuCommand(resolved, args, setState, runtime)) return;
@@ -796,8 +806,8 @@ async function streamResponse(
           // fall back to the un-enriched approval.
           const enrichedPending: ApprovalRequest[] = await Promise.all(
             stillPending.map(async (approval) => ({
-              ...mapApproval(approval),
-              ...((await fetchApprovalRiskDetails(approval)) ?? {}),
+              ...mapApproval(approval, runtime),
+              ...(approval.toolName === "approve_plan" ? {} : (await fetchApprovalRiskDetails(approval)) ?? {}),
             })),
           );
 
@@ -969,12 +979,20 @@ async function handleApproval(
   try {
     if (action === "approve") {
       const persist = rest.includes("persist");
+      const review = runtime.getPendingPlanReview(requestId);
+      const refusal = review && planReviewRefusal(review);
+      if (refusal) {
+        addMessage(setState, "system", refusal, "approval");
+        return;
+      }
       const result = runtime.approvePendingRequest(requestId, { persist, actor: "user" });
       addMessage(
         setState,
         "gordon",
         result
-          ? `\u2713 Approved: ${result.toolName}${persist && result.toolName !== "approve_plan" ? " (persisted)" : ""}`
+          ? result.toolName === "approve_plan"
+            ? "Plan approval acknowledged once. No order has been submitted."
+            : `\u2713 Approved: ${result.toolName}${persist ? " (persisted)" : ""}`
           : `No pending approval: ${requestId}`,
         "approval",
       );
@@ -1034,6 +1052,12 @@ export function handleApprovalDecision(
     addMessage(setState, "gordon", "\u2717 Denied.", "approval");
   } else {
     const persist = decision === "always" && approval?.toolName !== "approve_plan";
+    const review = runtime.getPendingPlanReview(approvalId);
+    const refusal = review && planReviewRefusal(review);
+    if (refusal) {
+      addMessage(setState, "system", refusal, "approval");
+      return;
+    }
     const resolved = runtime.approvePendingRequest(approvalId, {
       persist,
       actor: "user",
@@ -1042,7 +1066,11 @@ export function handleApprovalDecision(
     addMessage(
       setState,
       "gordon",
-      resolved ? `\u2713 Approved${persist ? " (always for this tool)" : ""}.` : "No current approval. Request a fresh review.",
+      resolved
+        ? resolved.toolName === "approve_plan"
+          ? "Plan approval acknowledged once. No order has been submitted."
+          : `\u2713 Approved${persist ? " (always for this tool)" : ""}.`
+        : "No current approval. Request a fresh review.",
       "approval",
     );
   }
@@ -1112,7 +1140,7 @@ function addMessage(
   }));
 }
 
-function mapApproval(a: RuntimeApprovalRequest): ApprovalRequest {
+function mapApproval(a: RuntimeApprovalRequest, runtime: SessionRuntime | null): ApprovalRequest {
   return {
     id: a.id,
     shortId: getRuntimeApprovalShortId(a.id),
@@ -1120,7 +1148,8 @@ function mapApproval(a: RuntimeApprovalRequest): ApprovalRequest {
     permissionScope: a.permissionScope,
     riskClass: a.riskClass,
     sideEffectLevel: a.sideEffectLevel,
-    reason: a.reason,
+    reason: a.toolName === "approve_plan" ? undefined : a.reason,
+    planReview: a.toolName === "approve_plan" ? runtime?.getPendingPlanReview(a.id) ?? undefined : undefined,
   };
 }
 

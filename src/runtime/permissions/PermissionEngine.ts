@@ -5,11 +5,12 @@ import { emitHook, runHooks } from "../../infra/hooks/engine.ts";
 import { exchangePortfolioIdentity } from "../../infra/safety/portfolioIdentity.ts";
 import {
   planApprovalIntentSchema, planApprovalReview, planAuthorizationScope,
-  type PlanApprovalIntent, type PlanHumanDecision,
+  type PlanApprovalIntent, type PlanHumanDecision, type PlanAuthorizationScope,
 } from "../../infra/storage/entities/planAuthorizations.ts";
 import type {
   RuntimeApprovalRequest,
   RuntimeApprovalRule,
+  RuntimePlanApprovalReview,
   RuntimeToolSpec,
 } from "../contracts/types.ts";
 import type { RuntimeStore } from "../state/RuntimeStore.ts";
@@ -223,6 +224,7 @@ export class PermissionEngine {
     (input: PermissionHookInput) => PermissionHookDecision | Promise<PermissionHookDecision>
   > = [defaultClassifier];
   private readonly approvalArgs = new Map<string, unknown>();
+  private readonly pendingPlanScopes = new Map<string, PlanAuthorizationScope>();
   private readonly approvedPlanDecisions = new Map<string, RuntimeApprovalRequest>();
   private readonly brokerConnectionIds = new WeakMap<object, string>();
   private operatorRules: RuntimeApprovalRule[] = [];
@@ -243,6 +245,7 @@ export class PermissionEngine {
     this.authorityEpoch = randomUUID();
     this.authorityScope = undefined;
     this.approvalArgs.clear();
+    this.pendingPlanScopes.clear();
     this.approvedPlanDecisions.clear();
     const { pending, recent, rules } = this.runtimeStore.getState().approvals;
     const pendingIds = new Set(pending.map((item) => item.id));
@@ -287,6 +290,38 @@ export class PermissionEngine {
 
   isCurrentAuthority(epoch: string): boolean {
     return this.authorityEpoch === epoch;
+  }
+
+  getPendingPlanReview(requestId: string): RuntimePlanApprovalReview | null {
+    const request = this.runtimeStore.getState().approvals.pending.find((entry) => entry.id === requestId);
+    if (request?.toolName !== "approve_plan") return null;
+    const scope = this.pendingPlanScopes.get(request.id);
+    const intent = planApprovalIntentSchema.safeParse(this.approvalArgs.get(request.id));
+    if (!scope || !intent.success || !this.isCurrentAuthority(scope.epoch)) {
+      return { status: "unavailable", reason: "The request no longer has current account and session authority." };
+    }
+    let reviewed: ReturnType<typeof planApprovalReview>;
+    try {
+      reviewed = planApprovalReview(intent.data, scope);
+    } catch {
+      return { status: "unavailable", reason: "The stored verification could not be read." };
+    }
+    if ("error" in reviewed) return { status: "unavailable", reason: reviewed.error };
+    const { plan, receipt } = reviewed;
+    if (!receipt.quote || (receipt.verdict !== "approve" && receipt.verdict !== "conditional")) {
+      return { status: "unavailable", reason: "The verification has no approvable quote and verdict." };
+    }
+    return {
+      status: "ready", planId: plan.id, verificationId: receipt.id, revision: receipt.revision,
+      venue: scope.venue, mode: scope.mode,
+      accountTag: createHash("sha256").update(scope.account).digest("hex").slice(0, 12),
+      symbol: plan.symbol, direction: plan.direction, allocation: plan.allocation.amount,
+      currency: plan.allocation.currency, entryType: plan.entry.type, entryPrice: plan.entry.price,
+      stopPrice: plan.stopLoss.price, targets: plan.takeProfit.map((target) => ({...target})),
+      routingPolicy: plan.routingPolicy ?? "maker_first",
+      quotePrice: receipt.quote.price, quoteObservedAt: receipt.quote.observedAt, expiresAt: receipt.expiresAt,
+      verdict: receipt.verdict, warnings: [...receipt.warnings], rationale: intent.data.rationale,
+    };
   }
 
   consumePlanApproval(context: GordonContext, intent: PlanApprovalIntent): PlanHumanDecision | null {
@@ -382,7 +417,8 @@ export class PermissionEngine {
       const parsed = planApprovalIntentSchema.safeParse(args);
       if (!parsed.success) return { status: "blocked", source: "policy", reason: "An explicit current verification ID and rationale are required." };
       const intent = parsed.data;
-      const review = planApprovalReview(intent, planAuthorizationScope(context));
+      const scope = planAuthorizationScope(context);
+      const review = planApprovalReview(intent, scope);
       if ("error" in review) return { status: "blocked", source: "policy", reason: review.error };
       const { receipt, plan } = review;
       const warning = receipt.warnings.length ? ` Warnings: ${receipt.warnings.join(" | ")}` : "";
@@ -398,7 +434,7 @@ export class PermissionEngine {
       if (approvalHook.blocked) return { status: "blocked", source: "hook", reason: approvalHook.reason };
       const issued = this.approvedPlanDecisions.get(hashApprovalArgs(intent));
       if (issued) return { status: "allowed", source: "human", request: issued };
-      const request = this.queueRequest(toolName, tool, "always_require_human", context, runtimeState, terms, intent);
+      const request = this.queueRequest(toolName, tool, "always_require_human", context, runtimeState, terms, intent, scope ?? undefined);
       return { status: "pending", source: "policy", request, reason: terms };
     }
     // Safety-critical deny-list precedes persisted *allow* rules: a broad or
@@ -614,6 +650,7 @@ export class PermissionEngine {
     }
     const exactPlanApproval = pending.toolName === "approve_plan";
     if (exactPlanApproval && options.actor === "permission-rule") return null;
+    if (exactPlanApproval && this.getPendingPlanReview(pending.id)?.status !== "ready") return null;
 
     const approved: RuntimeApprovalRequest = {
       ...pending,
@@ -692,7 +729,7 @@ export class PermissionEngine {
       decidedAt: new Date().toISOString(),
     };
 
-    if (options.persist) {
+    if (options.persist && denied.toolName !== "approve_plan") {
       this.upsertRule({
         id: randomUUID(),
         toolName: denied.toolName,
@@ -788,6 +825,7 @@ export class PermissionEngine {
     runtimeState: ReturnType<RuntimeStore["getState"]>,
     reason?: string,
     args?: unknown,
+    planScope?: PlanAuthorizationScope,
   ): RuntimeApprovalRequest {
     const fingerprint = buildFingerprint(tool, context, runtimeState, args);
     const existing = runtimeState.approvals.pending.find(
@@ -815,10 +853,14 @@ export class PermissionEngine {
       requestedAt: new Date().toISOString(),
     };
     this.approvalArgs.set(request.id, args);
+    if (planScope) this.pendingPlanScopes.set(request.id, planScope);
 
     const allPending = [request, ...runtimeState.approvals.pending];
     const pending = allPending.slice(0, 50);
-    for (const evicted of allPending.slice(50)) this.approvalArgs.delete(evicted.id);
+    for (const evicted of allPending.slice(50)) {
+      this.approvalArgs.delete(evicted.id);
+      this.pendingPlanScopes.delete(evicted.id);
+    }
     this.runtimeStore.setApprovalState({
       pending,
       recent: [request, ...runtimeState.approvals.recent].slice(0, 50),
@@ -870,6 +912,7 @@ export class PermissionEngine {
       ),
     });
     this.approvalArgs.delete(request.id);
+    this.pendingPlanScopes.delete(request.id);
   }
 
   private recordResolvedRequest(request: RuntimeApprovalRequest): void {

@@ -4,6 +4,7 @@ import { useRoutedInput, FOCUS_PRIORITY } from "../../input/InputRouterContext.t
 import { GordonSelect as Select } from "../../design-system/GordonSelect.js";
 import { getRiskColor, type RiskLevel } from "../../design-system/colorMap.ts";
 import { useTheme } from "../../themes/ThemeProvider.tsx";
+import { ApprovalDialog, type ApprovalRequest } from "../dialogs/ApprovalDialog.tsx";
 
 /**
  * ApprovalBrowser — Interactive approval manager
@@ -19,6 +20,7 @@ interface ApprovalItem {
   riskLevel: "standard" | "high" | "critical";
   summary: string;
   timestamp: string;
+  planApproval?: ApprovalRequest;
 }
 
 interface Props {
@@ -65,6 +67,15 @@ export function ApprovalBrowser({ pending, recent, onApprove, onDeny, onCancel }
     if (!item) {
       setDecidingId(null);
       return null;
+    }
+    if (item.planApproval) {
+      return (
+        <ApprovalDialog approval={item.planApproval} onDecision={(decision, id) => {
+          if (decision === "once") onApprove(id, false);
+          if (decision === "deny") onDeny(id);
+          setDecidingId(null);
+        }} />
+      );
     }
     return (
       <Box flexDirection="column" paddingX={1} paddingY={1}>

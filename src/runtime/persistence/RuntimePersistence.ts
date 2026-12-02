@@ -7,6 +7,8 @@ import type { RuntimeHistoryResult, RuntimeHistorySessionSummary } from "../cont
 import type { RuntimeSessionState } from "../state/SessionState.ts";
 import type { RuntimeTranscriptEntry } from "../contracts/types.ts";
 import type { HandoffArtifact, WorkerScratchpadEntry } from "../workers/HandoffArtifact.ts";
+import { projectRecoveryEvidence, type RecoveryScope, type RuntimeRecoveryView } from "../session/RuntimeRecovery.ts";
+import type { RuntimeStreamState } from "../state/StreamState.ts";
 
 interface PersistedHistoryRow {
   runtime_id: string;
@@ -151,6 +153,47 @@ export class RuntimePersistence {
         handoffs,
       },
     };
+  }
+
+  readRecovery(scope: RecoveryScope, turnId?: string): RuntimeRecoveryView {
+    return this.db.transaction(() => {
+      // The TUI chooses a new runtime ID on each launch. Match the durable
+      // stream itself, not the latest runtime globally or its mutable session pointer.
+      const row = this.db.query(`
+        WITH stored AS (
+          SELECT runtime_id, saved_at,
+            json_extract(CASE WHEN json_valid(session_state_json) THEN session_state_json END, '$.stream') AS stream_json
+          FROM runtime_snapshots
+        )
+        SELECT runtime_id, saved_at, stream_json FROM stored
+        WHERE json_extract(stream_json, '$.threadId') = ?1
+          AND json_extract(stream_json, '$.resourceId') = ?2
+          AND json_extract(stream_json, '$.recoveryAccountRef') = ?3
+          AND json_extract(stream_json, '$.turnId') IS NOT NULL
+          AND (?4 IS NULL OR json_extract(stream_json, '$.turnId') = ?4)
+        ORDER BY COALESCE(json_extract(stream_json, '$.startedAt'), saved_at) DESC, saved_at DESC
+        LIMIT 1
+      `).get(scope.threadId, scope.resourceId, scope.accountRef, turnId ?? null) as {
+        runtime_id: string; saved_at: string; stream_json: string | null;
+      } | null;
+      const stream = parseJson<RuntimeStreamState>(row?.stream_json);
+      if (!row || !stream?.turnId) {
+        return { status: "unknown" as const, reason: "No account-bound checkpoint for this thread and turn. Older records with no account binding are not shown.", evidence: [] };
+      }
+      const rows = this.db.query(`
+        SELECT entry_id, timestamp, content, metadata_json FROM runtime_transcript_entries
+        WHERE runtime_id = ?1 AND role = 'tool'
+          AND json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json END, '$.turnId') = ?2
+        ORDER BY entry_order ASC
+      `).all(row.runtime_id, stream.turnId) as Array<{
+        entry_id: string; timestamp: string; content: string; metadata_json: string | null;
+      }>;
+      const transcript: RuntimeTranscriptEntry[] = rows.map((entry) => ({
+        id: entry.entry_id, timestamp: entry.timestamp, content: entry.content, role: "tool",
+        metadata: parseJson<Record<string, unknown>>(entry.metadata_json),
+      }));
+      return projectRecoveryEvidence({ runtimeId: row.runtime_id, savedAt: row.saved_at, stream, transcript, scope });
+    })();
   }
 
   save(runtimeId: string, snapshot: RuntimePersistenceSnapshot): void {

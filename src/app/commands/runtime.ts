@@ -1,5 +1,6 @@
 import type { SessionRuntime } from "../../runtime/index.ts";
 import { getRuntimeApprovalShortId } from "../runtime/runtimeApprovalId.ts";
+import { formatPlanApprovalLines, planReviewRefusal } from "../presenters/PlanApprovalPresenter.ts";
 import {
   createRuntimeInspectorViewModel,
   formatRuntimeInspectorSummary,
@@ -43,6 +44,37 @@ export async function formatRuntimeSessionInfo(runtime: SessionRuntime): Promise
 
 export function formatRuntimeState(runtime: SessionRuntime): string {
   return formatRuntimeInspectorSummary(createRuntimeInspectorViewModel(runtime));
+}
+
+export function formatRuntimePlanReview(runtime: SessionRuntime, args: string): string {
+  const requestId = args.trim();
+  if (!requestId || /\s/.test(requestId)) return "Usage: /approval-review <request-id>";
+  const review = runtime.getPendingPlanReview(requestId);
+  if (!review) return planReviewRefusal(null)!;
+  return ["**Exact plan approval review**", "", ...formatPlanApprovalLines(review)].join("\n");
+}
+
+export function formatRuntimeRecovery(runtime: SessionRuntime, accountRef: string | undefined, args: string): string {
+  const turn = args.trim();
+  if (turn && !/^[A-Za-z0-9._:-]{1,140}$/.test(turn)) return "Usage: /recovery [turn-id]";
+  const view = runtime.getRecoveryView(accountRef, turn || undefined);
+  const lines = [`**Turn recovery · ${view.status.toUpperCase()}**`, "", view.reason];
+  if (view.turnId) {
+    lines.push(`- Turn \`${view.turnId}\` · account \`${view.accountTag}\` (masked reference)`,
+      `- Source \`${view.runtimeId}\` · checkpoint saved ${view.savedAt}`,
+      `- Reopen this record with \`/recovery ${view.turnId}\` while its checkpoint is retained.`);
+  }
+  if (view.evidence.length) {
+    lines.push("", "**Recorded tool events**");
+    for (const event of view.evidence) {
+      const state = event.endRecorded ? `${event.outcome} · terminal record` : "unknown · start recorded, no result";
+      lines.push(`- \`${event.tool}\` · ${state} · call \`${event.callId}\` · transcript entry \`${event.entryId}\``);
+    }
+  } else {
+    lines.push("", "No scoped tool evidence is available. That does not establish that no action occurred.");
+  }
+  lines.push("", "Read-only history. Nothing was re-run and no approval was restored. A tool event is not proof of an order fill. Reconcile with the venue before creating a fresh request if the external outcome is unclear.");
+  return lines.join("\n");
 }
 
 export function formatRuntimePlugins(runtime: SessionRuntime): string {
@@ -150,6 +182,13 @@ export function formatRuntimeApprovals(runtime: SessionRuntime): string {
     lines.push("Pending:");
     for (const request of pending.slice(0, 12)) {
       const shortId = getRuntimeApprovalShortId(request.id);
+      if (request.toolName === "approve_plan") {
+        const review = runtime.getPendingPlanReview(request.id);
+        lines.push(`- ${shortId} · exact plan approval · /approval-review ${shortId}`);
+        lines.push(`  ${planReviewRefusal(review) ?? `Approve once: /runtime-approve ${shortId}`}`);
+        lines.push(`  Deny once: /runtime-deny ${shortId} reason`);
+        continue;
+      }
       lines.push(
         `- ${shortId} · ${request.toolName} · ${request.approvalClass} · ${request.reason ?? "approval required"}`,
       );
@@ -186,6 +225,9 @@ export function applyRuntimeApprovalDecision(
   }
 
   const persist = tokens.some((token) => token.toLowerCase() === "persist");
+  const review = runtime.getPendingPlanReview(requestId);
+  const refusal = review && planReviewRefusal(review);
+  if (decision === "approve" && refusal) return refusal;
   const reason =
     decision === "deny"
       ? tokens
@@ -219,9 +261,9 @@ export function applyRuntimeApprovalDecision(
     `- Request: ${result.id}`,
     `- Short ID: ${getRuntimeApprovalShortId(result.id)}`,
     `- Tool: ${result.toolName}`,
-    `- Scope: ${persist ? "persistent" : "session"}`,
+    `- Scope: ${result.toolName === "approve_plan" ? "exact request, one shot" : persist ? "persistent" : "session"}`,
     `- Status: ${result.status}`,
-    result.reason ? `- Reason: ${result.reason}` : "",
+    result.reason && result.toolName !== "approve_plan" ? `- Reason: ${result.reason}` : "",
   ]
     .filter(Boolean)
     .join("\n");

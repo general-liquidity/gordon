@@ -37,6 +37,7 @@ import type { ScratchpadStore } from "../workers/ScratchpadStore.ts";
 import type { WorkerRegistry } from "../workers/WorkerRegistry.ts";
 import { createRuntimeSessionContext } from "./SessionContext.ts";
 import { SessionController } from "./SessionController.ts";
+import type { RuntimeRecoveryView } from "./RuntimeRecovery.ts";
 import { emitHook, runHooks } from "../../infra/hooks/engine.ts";
 import { resetActiveACELessonRevision } from "../../infra/agents/ace/activeRevision.ts";
 
@@ -126,6 +127,23 @@ export class SessionRuntime {
     return this.transcriptStore.list();
   }
 
+  getRecoveryView(accountRef?: string, turnId?: string): RuntimeRecoveryView {
+    const active = this.runtimeStore.getState().session;
+    const threadId = active.threadId ?? active.snapshot?.threadId;
+    const resourceId = active.resourceId ?? active.snapshot?.resourceId;
+    if (!threadId || !resourceId) {
+      return { status: "unknown", reason: "Select the original conversation before reviewing recovery evidence.", evidence: [] };
+    }
+    if (!accountRef || !/^[0-9a-f]{64}$/.test(accountRef)) {
+      return { status: "unknown", reason: "The active venue account could not be established without a new connection. No historical tool details are shown.", evidence: [] };
+    }
+    try {
+      return this.persistence.readRecovery({ threadId, resourceId, accountRef }, turnId);
+    } catch {
+      return { status: "unknown", reason: "The local recovery checkpoint could not be read.", evidence: [] };
+    }
+  }
+
   getTranscriptStore(): TranscriptStore {
     return this.transcriptStore;
   }
@@ -193,6 +211,14 @@ export class SessionRuntime {
 
   getPendingApprovals(): RuntimeApprovalRequest[] {
     return this.permissionEngine.listPending();
+  }
+
+  getPendingPlanReview(requestId: string) {
+    return this.permissionEngine.getPendingPlanReview(this.resolvePendingApprovalId(requestId));
+  }
+
+  expireTransientApprovals(reason: string): void {
+    this.permissionEngine.resetTransientAuthority(reason);
   }
 
   listApprovalRules() {
@@ -713,7 +739,7 @@ export class SessionRuntime {
       return exact.id;
     }
 
-    const partial = this.permissionEngine.listPending().find((entry) => {
+    const partial = this.permissionEngine.listPending().filter((entry) => {
       if (entry.id.startsWith(normalized)) {
         return true;
       }
@@ -721,6 +747,6 @@ export class SessionRuntime {
       const stripped = entry.id.replace(/^approval[-_:]*/i, "");
       return stripped === normalized || stripped.startsWith(normalized);
     });
-    return partial?.id ?? requestId;
+    return partial.length === 1 ? partial[0]!.id : requestId;
   }
 }

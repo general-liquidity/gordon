@@ -7,6 +7,8 @@ import { getRiskColor, type RiskLevel } from "../../design-system/colorMap.ts";
 import { useTheme } from "../../themes/ThemeProvider.tsx";
 import { Divider } from "../layout/Divider.tsx";
 import { useRoutedInput, FOCUS_PRIORITY } from "../../input/InputRouterContext.tsx";
+import type { RuntimePlanApprovalReview } from "../../../runtime/contracts/types.ts";
+import { formatPlanApprovalLines, planReviewRefusal } from "../../../app/presenters/PlanApprovalPresenter.ts";
 
 // ============================================================================
 // ApprovalDialog — Per-action approval (Claude Code permission dialog style)
@@ -41,6 +43,7 @@ export interface ApprovalRequest {
   /** Plain-language reasons from the risk kernel (top 3, pre-truncated). */
   riskReasons?: string[];
   counterOffer?: ApprovalCounterOffer;
+  planReview?: RuntimePlanApprovalReview;
 }
 
 export type ApprovalDecision = "always" | "once" | "deny" | "modify";
@@ -105,6 +108,9 @@ function RiskReasons({ reasons }: { reasons?: string[] }) {
 }
 
 export function ApprovalDialog({ approval, onDecision }: Props) {
+  if (approval.toolName === "approve_plan") {
+    return <PlanApprovalDialog approval={approval} onDecision={onDecision} />;
+  }
   if (approval.riskClass === "critical") {
     return <CriticalApproval approval={approval} onDecision={onDecision} />;
   }
@@ -112,6 +118,45 @@ export function ApprovalDialog({ approval, onDecision }: Props) {
     return <HighApproval approval={approval} onDecision={onDecision} />;
   }
   return <StandardApproval approval={approval} onDecision={onDecision} />;
+}
+
+/** Plan consent is a review of one receipt, never a tool-wide permission. */
+function PlanApprovalDialog({ approval, onDecision }: Props) {
+  const theme = useTheme();
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, []);
+  const review = approval.planReview ?? null;
+  const refusal = planReviewRefusal(review, now);
+  const lines = review ? formatPlanApprovalLines(review, now) : [refusal!];
+  const confirmLabel = review?.status === "ready" && review.verdict === "conditional"
+    ? "Acknowledge warnings and approve this revision once"
+    : "Approve this revision once";
+  const options = refusal
+    ? [{ label: "Dismiss stale request", value: "deny" }]
+    : [{ label: "Deny", value: "deny" }, { label: confirmLabel, value: "once" }];
+
+  return (
+    <Box flexDirection="column" marginTop={1}>
+      <Divider />
+      <Box flexDirection="column" paddingX={2}>
+        <Text bold color={theme.riskWarning}>PLAN APPROVAL [{approval.shortId}]</Text>
+        {lines.map((line, index) => <Text key={index} dimColor={index > 0}> {line}</Text>)}
+        <Box paddingLeft={2}>
+          <Select
+            options={options}
+            onChange={(value) => {
+              if (value === "once" && planReviewRefusal(review)) return;
+              onDecision(value === "once" ? "once" : "deny", approval.id);
+            }}
+          />
+        </Box>
+      </Box>
+      <Divider />
+    </Box>
+  );
 }
 
 // ── Standard (low/medium) — dividers, no borders ──

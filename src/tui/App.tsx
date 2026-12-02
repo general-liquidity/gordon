@@ -2759,10 +2759,30 @@ function AppRuntime() {
   }
 
   if (showApprovalBrowser) {
+    const approvalRuntime = getRuntime();
+    const approvalSession = approvalRuntime?.getState().session;
     return (
       <ApprovalBrowser
-        pending={[]}
-        recent={[]}
+        pending={pendingApprovals.map((approval) => ({
+          id: approval.id,
+          shortId: approval.shortId,
+          toolName: approval.toolName,
+          riskLevel: approval.riskClass === "critical" ? "critical" : approval.riskClass === "high" ? "high" : "standard",
+          summary: approval.planReview?.status === "ready"
+            ? `${approval.planReview.symbol} · revision ${approval.planReview.revision} · ${approval.planReview.mode}`
+            : approval.reason ?? "Review the pending request",
+          timestamp: "",
+          ...(approval.toolName === "approve_plan" && { planApproval: approval }),
+        }))}
+        recent={(approvalRuntime?.getRecentApprovals(12) ?? []).flatMap((record) => {
+          if (!approvalSession?.threadId || !approvalSession.resourceId ||
+              record.threadId !== approvalSession.threadId || record.resourceId !== approvalSession.resourceId) return [];
+          if (record.status !== "approved" && record.status !== "denied") return [];
+          const riskLevel = record.riskClass === "critical" ? "critical" : record.riskClass === "high" ? "high" : "standard";
+          return [{ id: record.id, shortId: record.id.slice(0, 8), toolName: record.toolName, riskLevel,
+            summary: `${record.toolName} · ${record.status}`, decision: record.status,
+            timestamp: record.requestedAt, decidedAt: record.decidedAt ?? record.requestedAt }];
+        })}
         onApprove={(id, persist) => {
           handleSubmit(`approve ${id}${persist ? " persist" : ""}`);
           setShowApprovalBrowser(false);

@@ -44,7 +44,10 @@ import {
   RequestNotPendingError,
 } from "../../infra/agents/runtime/humanInputTool.ts";
 import { handleTelemetryCommand, handleContextCommand } from "../../app/commands/index.ts";
-import { compactRuntimeTranscript } from "../../app/commands/runtime.ts";
+import {
+  compactRuntimeTranscript, formatRuntimePlanReview, formatRuntimeRecovery,
+} from "../../app/commands/runtime.ts";
+import { planReviewRefusal } from "../../app/presenters/PlanApprovalPresenter.ts";
 import { getRuntimeApprovalShortId } from "../../app/runtime/runtimeApprovalId.ts";
 import type { Message } from "../components/messages/MessageBubble.tsx";
 import type { StateUpdater } from "./runtime.js";
@@ -347,8 +350,15 @@ export async function handleRuntimeMenuCommand(
   args: string,
   setState: StateUpdater,
   runtime: SessionRuntime,
+  recoveryAccountRef?: string,
 ): Promise<boolean> {
   switch (target) {
+    case "recovery":
+      addMessage(setState, "system", formatRuntimeRecovery(runtime, recoveryAccountRef, args));
+      return true;
+    case "approval-review":
+      addMessage(setState, "system", formatRuntimePlanReview(runtime, args), "approval");
+      return true;
     case "runtime-state":
     case "rstate":
     case "rs": {
@@ -403,6 +413,12 @@ export async function handleRuntimeMenuCommand(
         return true;
       }
       const parts = args.split(/\s+/);
+      const review = runtime.getPendingPlanReview(parts[0]!);
+      const refusal = review && planReviewRefusal(review);
+      if (refusal) {
+        addMessage(setState, "system", refusal, "approval");
+        return true;
+      }
       const result = runtime.approvePendingRequest(parts[0]!, {
         persist: parts.includes("persist"),
         actor: "user",
@@ -410,7 +426,9 @@ export async function handleRuntimeMenuCommand(
       addMessage(
         setState,
         "gordon",
-        result ? `Approved: ${result.toolName}` : `No pending approval: ${parts[0]}`,
+        result?.toolName === "approve_plan"
+          ? "Plan approval acknowledged once. No order has been submitted."
+          : result ? `Approved: ${result.toolName}` : `No pending approval: ${parts[0]}`,
       );
       return true;
     }

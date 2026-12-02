@@ -65,7 +65,7 @@ export class RuntimeStore {
     });
   }
 
-  startStream(input: { session: RuntimeSessionContext; userMessage: string }): RuntimeSessionState {
+  startStream(input: { session: RuntimeSessionContext; userMessage: string; recoveryAccountRef?: string }): RuntimeSessionState {
     return this.patch({
       session: {
         ...input.session,
@@ -77,6 +77,7 @@ export class RuntimeStore {
         turnId: randomUUID(),
         threadId: input.session.threadId,
         resourceId: input.session.resourceId,
+        recoveryAccountRef: input.recoveryAccountRef,
         startedAt: new Date().toISOString(),
       },
       lastError: undefined,

@@ -182,6 +182,34 @@ export interface RuntimeApprovalRequest {
   decidedAt?: string;
 }
 
+/** Read-only projection of an exact in-process approval request. Never persisted as authority. */
+export type RuntimePlanApprovalReview =
+  | { status: "unavailable"; reason: string }
+  | {
+      status: "ready";
+      planId: string;
+      verificationId: string;
+      revision: number;
+      venue: string;
+      mode: "paper" | "live";
+      accountTag: string;
+      symbol: string;
+      direction: string;
+      allocation: number;
+      currency: string;
+      entryType: string;
+      entryPrice: number | null;
+      stopPrice: number;
+      targets: Array<{ price: number; percentToSell: number }>;
+      routingPolicy: "maker_first" | "any";
+      quotePrice: number;
+      quoteObservedAt: number;
+      expiresAt: number;
+      verdict: "approve" | "conditional";
+      warnings: string[];
+      rationale: string;
+    };
+
 export interface RuntimeApprovalRule {
   id: string;
   toolName?: string;
