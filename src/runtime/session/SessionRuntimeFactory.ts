@@ -43,9 +43,8 @@ function isOperatorSettingsEnabled(): boolean {
 
 /**
  * FW5b — Apply operator-authored interruptOn rules from .claude/settings.json
- * to a freshly-constructed runtime store. Called after hydration so persisted
- * approval state stays intact; settings rules are appended (not replaced) on
- * top, letting PermissionEngine's specificity ranking resolve overlaps.
+ * to a freshly-constructed runtime store. Hydration preserves history, not
+ * active rules. Load the operator-authored policy from its current source.
  *
  * No-op when the OPERATOR_SETTINGS flag is off. Failures are logged but
  * non-fatal — runtime construction never blocks on settings loading.

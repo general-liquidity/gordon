@@ -371,7 +371,26 @@ export class SessionRuntime {
           })),
         );
       }
-      this.runtimeStore.replace(options.runtimeState);
+      const { approvals } = options.runtimeState;
+      const decidedAt = new Date().toISOString();
+      const pendingIds = new Set(approvals.pending.map((entry) => entry.id));
+      this.runtimeStore.replace({
+        ...options.runtimeState,
+        approvals: {
+          pending: [],
+          rules: [],
+          recent: [
+            ...approvals.pending.map((entry) => ({
+              ...entry,
+              status: "expired" as const,
+              decidedAt,
+              reason: "Runtime restarted. Request a fresh approval before continuing.",
+            })),
+            ...approvals.recent.filter((entry) => !pendingIds.has(entry.id)),
+          ].slice(0, 50),
+          lastUpdatedAt: pendingIds.size ? decidedAt : approvals.lastUpdatedAt,
+        },
+      });
     }
     if (options.transcript) {
       this.transcriptStore.replace(options.transcript);

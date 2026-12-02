@@ -5,6 +5,7 @@ import { describe, expect, it } from "bun:test";
 
 import { RuntimePersistence } from "../persistence/RuntimePersistence.ts";
 import { SessionRuntimeFactory } from "./SessionRuntimeFactory.ts";
+import type { RuntimeApprovalRequest } from "../contracts/types.ts";
 
 describe("SessionRuntimeFactory integration", () => {
   it("persists and restores runtime transcript, scratchpad, and history across factory instances", async () => {
@@ -37,12 +38,48 @@ describe("SessionRuntimeFactory integration", () => {
         content: "BTC pullback watch",
       });
       runtime.persistNow();
+      const snapshot = persistence.load("app")!;
+      const pending: RuntimeApprovalRequest = {
+        id: "request-1",
+        toolName: "execute_plan",
+        permissionScope: "livetrade.execute",
+        approvalClass: "always_require_human",
+        riskClass: "high",
+        sideEffectLevel: "execution",
+        runtimeId: "app",
+        resourceId: "old-account",
+        threadId: "old-thread",
+        fingerprint: "order-intent",
+        status: "pending",
+        requestedAt: "2026-01-01T00:00:02.000Z",
+      };
+      persistence.save("app", {
+        ...snapshot,
+        runtimeState: {
+          ...runtime.getState(),
+          approvals: {
+            pending: [pending],
+            recent: [pending],
+            rules: [
+              {
+                id: "old-rule",
+                toolName: "execute_plan",
+                decision: "allow",
+                scope: "persistent",
+                createdBy: "old-account",
+                createdAt: pending.requestedAt,
+              },
+            ],
+            lastUpdatedAt: pending.requestedAt,
+          },
+        },
+      });
 
       reloadedFactory = new SessionRuntimeFactory({
         persistence,
         resolveContext: async () =>
           ({
-            userId: "user-1",
+            userId: "new-account",
             config: { permissionMode: "ask" },
           }) as any,
       });
@@ -52,6 +89,11 @@ describe("SessionRuntimeFactory integration", () => {
       expect(restored.getScratchpadEntries()).toHaveLength(1);
       expect(restored.searchHistory("BTC")).toHaveLength(2);
       expect(restored.listRecentHistory(1)[0]?.runtimeId).toBe("app");
+      expect(restored.getState().approvals.pending).toEqual([]);
+      expect(restored.getState().approvals.rules.some((rule) => rule.id === "old-rule")).toBe(false);
+      expect(restored.getState().approvals.recent).toMatchObject([
+        { id: pending.id, status: "expired" },
+      ]);
     } finally {
       factory?.dispose();
       reloadedFactory?.dispose();
