@@ -12,7 +12,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { KEEPER_FLAGS } from "./system.ts";
@@ -44,11 +44,11 @@ function isToggleName(flag: string): boolean {
 
 function sourceFiles(dir: string): string[] {
   const out: string[] = [];
-  for (const entry of readdirSync(dir)) {
-    const full = join(dir, entry);
-    if (statSync(full).isDirectory()) {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
       out.push(...sourceFiles(full));
-    } else if (entry.endsWith(".ts") && !entry.endsWith(".test.ts")) {
+    } else if (entry.isFile() && entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")) {
       out.push(full);
     }
   }
@@ -115,16 +115,36 @@ function readerFlags(): ReaderFlag[] {
   return found;
 }
 
-function uncommentedProductionSource(): string {
-  return sourceFiles(SRC_DIR)
-    .filter(
-      (file) =>
-        !file.endsWith(".test.ts") && file !== import.meta.path && !INVENTORY_ONLY_FILES.has(file),
-    )
-    .map((file) => readFileSync(file, "utf8"))
-    .join("\n")
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/\/\/.*$/gm, "");
+function findUnreferencedFlags(): string[] {
+  const missing = new Set<string>(KEEPER_FLAGS.map(({ name }) => name));
+  // Git's parallel worktree scan avoids opening thousands of Windows files
+  // on the Bun test thread. Retain the filesystem path for source archives.
+  const git = Bun.which("git");
+  const grep = git
+    ? Bun.spawnSync({
+        cmd: [git, "grep", "-l", "-z", "--untracked", "-F", "GORDON_", "--", "*.ts"],
+        cwd: SRC_DIR,
+        stderr: "pipe",
+      })
+    : undefined;
+  const candidates =
+    grep?.exitCode === 0
+      ? grep.stdout
+          .toString()
+          .split("\0")
+          .filter(Boolean)
+          .map((file) => join(SRC_DIR, file))
+      : sourceFiles(SRC_DIR);
+  for (const file of candidates) {
+    if (file.endsWith(".test.ts")) continue;
+    if (INVENTORY_ONLY_FILES.has(file)) continue;
+    const source = readFileSync(file, "utf8");
+    if (!source.includes("GORDON_")) continue;
+    const uncommented = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
+    for (const match of uncommented.matchAll(/\bGORDON_[A-Z0-9_]+\b/g)) missing.delete(match[0]);
+    if (!missing.size) break;
+  }
+  return [...missing];
 }
 
 describe("the /flags registry covers every safety gate", () => {
@@ -161,11 +181,7 @@ describe("the /flags registry covers every safety gate", () => {
   });
 
   test("every registry row is referenced by production code outside the registry", () => {
-    const production = uncommentedProductionSource();
-    const unreachable = KEEPER_FLAGS.map((flag) => flag.name).filter(
-      (name) => !production.includes(name),
-    );
-    expect(unreachable).toEqual([]);
+    expect(findUnreferencedFlags()).toEqual([]);
   });
 });
 

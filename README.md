@@ -275,7 +275,6 @@ The [architecture guide](./docs/architecture.md) explains each boundary and link
 | <img height="16" align="top" src="./assets/stack/mcp.png" alt="" /> [MCP](https://modelcontextprotocol.io) | External tool servers |
 | <img height="16" align="top" src="./assets/stack/acp.png" alt="" /> [ACP](https://agentclientprotocol.com) | Editor and IDE integration |
 | <img height="16" align="top" src="./assets/stack/biome.svg" alt="" /> Biome | Lint and format |
-| <img height="16" align="top" src="./assets/stack/opentelemetry.svg" alt="" /> OpenTelemetry | Local tracing and metrics |
 
 ## Scope and limitations
 

@@ -143,7 +143,7 @@ Source: [`src/infra/hooks/`](../src/infra/hooks/).
 - SQLite stores the local audit log.
 - The audit chain is HMAC-signed and records rationale on safety-critical actions.
 - The event bus connects market, plan, execution, and radar lifecycles.
-- OpenTelemetry instrumentation remains local; external export has been removed.
+- Structured logs and Gordon's audit records are local. The OpenTelemetry compatibility hooks are no-ops.
 
 ## Evaluation architecture
 

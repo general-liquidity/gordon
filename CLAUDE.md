@@ -90,7 +90,7 @@ const report = detectRegressions(result.results[0], result.results[1]);
 if (report.hasBlockingRegression) process.exit(1);
 ```
 
-The harness is **trajectory-agnostic** — caller supplies pre-recorded trajectories per variant. No live Mastra spawn yet (deferred — running the orchestrator during eval has side effects on audit log + permission state). Workflow: capture trajectories from paper-mode runs, feed baseline + candidate to `runEvalSuite`, gate CI on `hasBlockingRegression`. Default judge `anthropic/claude-sonnet-4-6` — override via `judgeOptions.judgeModel`.
+The harness scores recorded trajectories. The opt-in provider runner uses the orchestrator in an isolated paper sandbox with no live execution adapter. It captures the current attempt's stream and refuses missing evidence. The offline gate checks committed synthetic fixtures. An opt-in judged regression gate additionally requires two captured cohorts covering the full suite with matching evidence pins and a working judge. Override the default judge with `judgeOptions.judgeModel`.
 
 **Tri-judge panel (CREAO anti-bias pattern).** Pass `panelOptions: {}` to `runEvalSuite` instead of `judgeOptions` to route through `DEFAULT_PANEL` (Anthropic + OpenAI + Google in parallel via Dedalus). Failing judges drop from the consensus; the result is averaged across surviving members. A single judge can self-prefer its own family's outputs by ~0.3; cross-family averaging washes that out. Override panel composition via `panelOptions.panel: string[]`.
 

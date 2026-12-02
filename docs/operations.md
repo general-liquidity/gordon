@@ -147,7 +147,7 @@ export DO_NOT_TRACK=1
 export GORDON_TELEMETRY_DISABLED=1
 ```
 
-OpenTelemetry instrumentation and traces remain local; external OTLP export has been removed.
+Gordon records structured logs and audit evidence locally. The OpenTelemetry hooks do not collect or export spans.
 
 ## External hooks
 
