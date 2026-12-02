@@ -20,6 +20,7 @@ import { evaluateSignalRule, type EvaluationContext } from "./conditions.ts";
 export class DSLStrategyAdapter {
   readonly id: string;
   readonly name: string;
+  readonly managesPosition = true;
   private dsl: StrategyDSL;
   private prevBar?: OHLC;
   private prevIndicators?: IndicatorState;
@@ -53,17 +54,17 @@ export class DSLStrategyAdapter {
     this.prevBar = { ...bar };
     this.prevIndicators = { ...indicators };
 
-    // Check filters first
-    if (!this.checkFilters(bar, indicators)) {
-      return this.holdSignal(bar);
-    }
-
-    // If we have a position, check exit conditions
+    // Entry filters must not suppress an exit, and a delayed exit may only
+    // close the specific position that caused it.
     if (position) {
       const exitSignal = this.checkExitConditions(bar, indicators, position);
       if (exitSignal) {
-        return exitSignal;
+        return { ...exitSignal, exitPositionId: position.id };
       }
+      return this.holdSignal(bar);
+    }
+
+    if (!this.checkFilters(bar, indicators)) {
       return this.holdSignal(bar);
     }
 

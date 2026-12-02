@@ -65,6 +65,9 @@ export interface Signal {
   /** Absolute take-profit price to attach to a newly opened position. */
   takeProfit?: number;
 
+  /** Reduce only this simulated position. A late exit cannot open or reverse exposure. */
+  exitPositionId?: string;
+
   /** Grid level index (0-based) for grid/DCA strategies. When set, the engine allows multiple concurrent positions. */
   gridLevel?: number;
 

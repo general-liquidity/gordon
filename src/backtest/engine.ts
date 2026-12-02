@@ -140,6 +140,7 @@ interface BacktestableStrategy {
   name: string;
   generateSignal(bar: OHLC, indicators: IndicatorState, position: Position | null): Signal | null;
   resetForBacktest?: () => void;
+  managesPosition?: boolean;
   kellyParams?: {
     winRate: number;
     avgWin: number;
@@ -267,8 +268,10 @@ export class BacktestEngine {
 
       this.flushPendingSignals(bar);
 
-      // Only process signals when there's no single position OR we're in grid mode
-      if (!this.position || this.gridPositions.length > 0) {
+      // Older strategies express their exits as protection attached to the
+      // entry signal. Position-aware DSL strategies also emit bound exits.
+      if (!this.position || this.gridPositions.length > 0 ||
+        ("managesPosition" in adjustedStrategy && adjustedStrategy.managesPosition)) {
         // Get signal from strategy
         const signal = this.getStrategySignal(adjustedStrategy, bar, i, data, indicatorState);
 
@@ -365,6 +368,15 @@ export class BacktestEngine {
    * Grid mode activates when signal.gridLevel is defined.
    */
   private executeSignal(signal: Signal, bar: OHLC): void {
+    if (signal.exitPositionId !== undefined) {
+      const position = this.position;
+      if (position?.id === signal.exitPositionId &&
+          ((position.side === "LONG" && signal.type === "SELL") ||
+           (position.side === "SHORT" && signal.type === "BUY"))) {
+        this.closePosition(signal.price || bar.close, bar, "SIGNAL_EXIT");
+      }
+      return;
+    }
     const signalType = signal.type;
     const isGridSignal = signal.gridLevel !== undefined;
 

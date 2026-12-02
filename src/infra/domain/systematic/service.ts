@@ -786,6 +786,9 @@ export async function processSystematicBacktest(
         sourceId: dataset.sourceId,
         sourceKind: dataset.sourceKind,
         marketFamily: dataset.marketFamily,
+        symbol: dataset.symbol,
+        timeframe: dataset.timeframe,
+        observedAt: coverage.observedAt,
         coverageEvidence: coverage,
       },
     };
