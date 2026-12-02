@@ -300,7 +300,7 @@ export const createPlanTool = createTool({
       .enum(["maker_first", "any"])
       .optional()
       .describe(
-        "Order routing. 'maker_first' (default) waits for a passive fill — captures the +1.12% maker edge and avoids the −1.12% taker tax (Becker 72.1M-trade study). 'any' allows market orders without further confirmation. With maker_first + market entry, verify_plan flags it; operator must approve_plan with overrideVerifyVerdict=true to proceed.",
+        "Routing preference. 'maker_first' (default) requires explicit review of a market entry. 'any' permits either order style, subject to normal verification and consent. A limit price alone does not guarantee a maker fill.",
       ),
     mentalState: z
       .object({
@@ -644,7 +644,7 @@ export const verifyPlanTool = createTool({
     const routingConflict = planRoutingPolicy === "maker_first" && plan.entry.type === "market";
     if (routingConflict) {
       warnings.push(
-        "ROUTING_VIOLATION: plan has routingPolicy='maker_first' but entry.type='market' — crossing the spread surrenders the +1.12% maker edge (Becker 2026, 72.1M trades). Convert to a limit entry, or approve with overrideVerifyVerdict=true to accept the taker tax.",
+        "ROUTING_VIOLATION: a market entry does not meet the maker-first preference. Use a limit entry or obtain explicit operator review of the market entry.",
       );
     }
 

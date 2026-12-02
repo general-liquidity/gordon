@@ -81,6 +81,22 @@ describe("computePlanContentHash", () => {
 });
 
 describe("approvedContentHash storage", () => {
+  test("a stored routing policy survives a reload with its original hash", () => {
+    const plan = createPlan(planFixture({ routingPolicy: "any" }));
+    const reloaded = getPlan(plan.id)!;
+    expect(reloaded.routingPolicy).toBe("any");
+    expect(computePlanContentHash(reloaded)).toBe(computePlanContentHash(plan));
+  });
+
+  test("changing routing policy persists the new value and invalidates consent", () => {
+    const plan = createPlan(planFixture({ status: "APPROVED", routingPolicy: "any" }));
+    setApprovedContentHash(plan.id, computePlanContentHash(plan));
+    updatePlan(plan.id, { routingPolicy: "maker_first" });
+    expect(getPlan(plan.id)?.routingPolicy).toBe("maker_first");
+    expect(getPlan(plan.id)?.status).toBe("DRAFT");
+    expect(getApprovedContentHash(plan.id)).toBeNull();
+  });
+
   test("set/get roundtrip; defaults to null", () => {
     const plan = createPlan(planFixture());
     expect(getApprovedContentHash(plan.id)).toBeNull();

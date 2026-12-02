@@ -116,6 +116,11 @@ export function initDatabase(): Database {
     // Column already exists, ignore error
   }
 
+  if (!db.query("PRAGMA table_info(plans)").all().some((column) =>
+    (column as { name?: string }).name === "routingPolicy")) {
+    db.run("ALTER TABLE plans ADD COLUMN routingPolicy TEXT");
+  }
+
   // Create trades table
   db.run(`
     CREATE TABLE IF NOT EXISTS trades (

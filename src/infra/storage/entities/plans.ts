@@ -108,6 +108,9 @@ function rowToPlan(row: Record<string, unknown>): Plan {
     grid: row.grid ? JSON.parse(row.grid as string) : null,
     stopLoss: JSON.parse(row.stopLoss as string),
     takeProfit: JSON.parse(row.takeProfit as string),
+    ...(row.routingPolicy === "maker_first" || row.routingPolicy === "any"
+      ? { routingPolicy: row.routingPolicy }
+      : {}),
     reasoning: row.reasoning as string,
     status: row.status as PlanStatus,
   };
@@ -125,8 +128,8 @@ export function createPlan(plan: Omit<Plan, "id" | "createdAt">): Plan {
   const expiresAt = plan.expiresAt ?? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
 
   const stmt = db.prepare(`
-    INSERT INTO plans (id, createdAt, expiresAt, symbol, direction, strategy, allocation, entry, dca, grid, stopLoss, takeProfit, reasoning, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO plans (id, createdAt, expiresAt, symbol, direction, strategy, allocation, entry, dca, grid, stopLoss, takeProfit, reasoning, status, routingPolicy)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   stmt.run(
@@ -144,6 +147,7 @@ export function createPlan(plan: Omit<Plan, "id" | "createdAt">): Plan {
     JSON.stringify(plan.takeProfit),
     plan.reasoning,
     plan.status,
+    plan.routingPolicy ?? null,
   );
 
   return {
@@ -196,7 +200,7 @@ export function updatePlan(id: string, updates: Partial<Plan>): Plan {
 
   const stmt = db.prepare(`
     UPDATE plans
-    SET symbol = ?, direction = ?, strategy = ?, allocation = ?, entry = ?, dca = ?, grid = ?, stopLoss = ?, takeProfit = ?, reasoning = ?, status = ?, expiresAt = ?
+    SET symbol = ?, direction = ?, strategy = ?, allocation = ?, entry = ?, dca = ?, grid = ?, stopLoss = ?, takeProfit = ?, reasoning = ?, status = ?, expiresAt = ?, routingPolicy = ?
     WHERE id = ?
   `);
 
@@ -213,6 +217,7 @@ export function updatePlan(id: string, updates: Partial<Plan>): Plan {
     updated.reasoning,
     updated.status,
     updated.expiresAt ?? null,
+    updated.routingPolicy ?? null,
     id,
   );
 
