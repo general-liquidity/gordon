@@ -16,6 +16,7 @@ function makePlan(): Plan {
   return {
     id: PLAN_ID,
     createdAt: new Date().toISOString(),
+    expiresAt: "2100-01-01T00:00:00.000Z",
     symbol: SYMBOL,
     direction: "long",
     strategy: "support_bounce",

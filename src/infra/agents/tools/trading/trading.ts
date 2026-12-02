@@ -68,6 +68,7 @@ import {
   computePlanContentHash,
   setApprovedContentHash,
   getApprovedContentHash,
+  planExpiryError,
 } from "../../../storage/entities/plans.ts";
 import { validateTrade } from "../../middleware/guardrails.ts";
 import { listTrades, getTrade } from "../../../storage/entities/trades.ts";
@@ -602,6 +603,8 @@ export const executePlanTool = createTool({
     // trade-relevant fields (symbol, side, entry, size, stop, TPs). If the
     // plan was mutated after approval — or carries no recorded hash at all —
     // the approval does not cover this content. Fail closed: re-approve.
+    const deadlineError = planExpiryError(plan);
+    if (deadlineError) return { success: false, error: deadlineError };
     const approvedContentHash = getApprovedContentHash(planId);
     const currentContentHash = computePlanContentHash(plan);
     if (approvedContentHash !== currentContentHash) {
@@ -1392,6 +1395,16 @@ export const executePlanTool = createTool({
         }
       }
 
+      // Re-read after the asynchronous policy and data checks, before dispatch.
+      const currentPlan = getPlan(planId);
+      if (!currentPlan || currentPlan.status !== "APPROVED" ||
+          currentPlan.expiresAt !== plan.expiresAt ||
+          computePlanContentHash(currentPlan) !== currentContentHash ||
+          getApprovedContentHash(planId) !== currentContentHash) {
+        return { success: false, error: "The approved plan revision changed during execution checks." };
+      }
+      const dispatchDeadlineError = planExpiryError(currentPlan);
+      if (dispatchDeadlineError) return { success: false, error: dispatchDeadlineError };
       const result = await executePlan(ctx.exchange, plan, ctx.config, {
         totalValue: ctx.portfolioValue,
         availableCash: ctx.availableCash,
@@ -1780,6 +1793,9 @@ export const approvePlanTool = createTool({
         { toolName: "approve_plan" },
       );
     }
+
+    const deadlineError = planExpiryError(plan);
+    if (deadlineError) return { success: false, error: deadlineError };
 
     if (isWipLimitEnabled()) {
       const wipGate = gateSessionPlan(plan.symbol, plan.strategy);

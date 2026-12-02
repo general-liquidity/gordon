@@ -74,6 +74,14 @@ export function computePlanContentHash(plan: Plan): string {
   return createHash("sha256").update(JSON.stringify(content)).digest("hex");
 }
 
+/** A missing or malformed deadline is legacy history, not active order authority. */
+export function planExpiryError(plan: Pick<Plan, "expiresAt">, now = Date.now()): string | null {
+  const expiresAt = Date.parse(plan.expiresAt ?? "");
+  if (!Number.isFinite(expiresAt)) return "Plan has no valid expiry. Create a fresh plan.";
+  if (expiresAt <= now) return "Plan has expired. Create a fresh plan before approving or executing.";
+  return null;
+}
+
 /**
  * Stores the content hash captured at approval time. execute_plan recomputes
  * and compares — a mismatch means the plan was mutated after approval.
@@ -193,14 +201,16 @@ export function updatePlan(id: string, updates: Partial<Plan>): Plan {
   // tried to set a status of its own in the same update.
   const demoted =
     existing.status === "APPROVED" &&
-    computePlanContentHash(existing) !== computePlanContentHash(updated);
+    (computePlanContentHash(existing) !== computePlanContentHash(updated) ||
+      existing.expiresAt !== updated.expiresAt);
   if (demoted) {
     updated.status = "DRAFT";
   }
 
   const stmt = db.prepare(`
     UPDATE plans
-    SET symbol = ?, direction = ?, strategy = ?, allocation = ?, entry = ?, dca = ?, grid = ?, stopLoss = ?, takeProfit = ?, reasoning = ?, status = ?, expiresAt = ?, routingPolicy = ?
+    SET symbol = ?, direction = ?, strategy = ?, allocation = ?, entry = ?, dca = ?, grid = ?, stopLoss = ?, takeProfit = ?, reasoning = ?, status = ?, expiresAt = ?, routingPolicy = ?,
+        approvedContentHash = CASE WHEN ? THEN NULL ELSE approvedContentHash END
     WHERE id = ?
   `);
 
@@ -218,11 +228,11 @@ export function updatePlan(id: string, updates: Partial<Plan>): Plan {
     updated.status,
     updated.expiresAt ?? null,
     updated.routingPolicy ?? null,
+    demoted ? 1 : 0,
     id,
   );
 
   if (demoted) {
-    db.prepare("UPDATE plans SET approvedContentHash = NULL WHERE id = ?").run(id);
     recordStructuredObservation({
       eventType: "plan.approval_demoted",
       workflow: "execution",
@@ -233,7 +243,7 @@ export function updatePlan(id: string, updates: Partial<Plan>): Plan {
       planId: id,
       symbol: updated.symbol,
       reason:
-        "Trade-relevant plan fields changed after approval — demoted to DRAFT; re-approval required before execution.",
+        "Trade-relevant plan fields or expiry changed after approval. Re-approval is required before execution.",
     });
   }
 

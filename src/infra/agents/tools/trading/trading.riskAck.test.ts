@@ -69,6 +69,7 @@ function makePlan(status: PlanStatus = "APPROVED"): Plan {
   return {
     id: PLAN_ID,
     createdAt: new Date().toISOString(),
+    expiresAt: "2100-01-01T00:00:00.000Z",
     symbol: "GORDONACKUSDT",
     direction: "long",
     strategy: "support_bounce",

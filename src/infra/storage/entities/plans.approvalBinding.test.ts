@@ -133,6 +133,13 @@ describe("updatePlan demotion on APPROVED content mutation", () => {
     expect(getApprovedContentHash(plan.id)).toBeNull();
   });
 
+  test("extending the expiry cannot extend approval authority", () => {
+    const plan = approvedPlan();
+    updatePlan(plan.id, { expiresAt: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString() });
+    expect(getPlan(plan.id)?.status).toBe("DRAFT");
+    expect(getApprovedContentHash(plan.id)).toBeNull();
+  });
+
   test("status-only updates do not demote (approve, execute transitions)", () => {
     const plan = approvedPlan();
     const result = updatePlan(plan.id, { status: "EXECUTING" });

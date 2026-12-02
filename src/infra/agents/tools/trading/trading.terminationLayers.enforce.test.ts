@@ -31,6 +31,7 @@ const plan: Plan = {
   dca: null,
   grid: null,
   createdAt: new Date().toISOString(),
+  expiresAt: "2100-01-01T00:00:00.000Z",
 };
 
 const CLEAR: PreTradeInput = {

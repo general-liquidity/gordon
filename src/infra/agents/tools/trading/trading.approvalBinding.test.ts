@@ -137,6 +137,13 @@ async function exec(planId: string, ctxOptions: Parameters<typeof makeExecContex
 }
 
 describe("approve_plan content binding", () => {
+  test("rejects an expired plan without waiting for periodic expiry cleanup", async () => {
+    const plan = createPlan(planFixture({ expiresAt: new Date(Date.now() - 10_000).toISOString() }));
+    const result = await approve(plan.id);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("Plan has expired");
+    expect(getPlan(plan.id)?.status).toBe("DRAFT");
+  });
   test("approval stores the canonical content hash", async () => {
     const plan = createPlan(planFixture());
     const result = await approve(plan.id);
@@ -147,6 +154,15 @@ describe("approve_plan content binding", () => {
 });
 
 describe("execute_plan content binding", () => {
+  test("expired approval cannot execute even if APPROVED has not been cleaned up", async () => {
+    const plan = createPlan(planFixture());
+    expect((await approve(plan.id)).success).toBe(true);
+    getDatabase().prepare("UPDATE plans SET expiresAt = ? WHERE id = ?")
+      .run(new Date(Date.now() - 10_000).toISOString(), plan.id);
+    const result = await exec(plan.id);
+    expect(result.success).toBe(false);
+    expect(result.error).toContain("Plan has expired");
+  });
   test("approve → mutate via updatePlan → execute is rejected (demoted to DRAFT)", async () => {
     const plan = createPlan(planFixture());
     await approve(plan.id);
