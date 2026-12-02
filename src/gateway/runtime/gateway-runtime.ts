@@ -35,6 +35,8 @@ import { computeNextRunAt } from "../scheduler/index.ts";
 import { PortfolioContextBuilder } from "../../core/risk-kernel/portfolio-context.ts";
 import { evaluateBaselineCircuitBreakers } from "../circuit-breakers/index.ts";
 import { computeCircuitBreakerLiveData } from "../circuit-breakers/data-provider.ts";
+import { exchangePortfolioIdentity } from "../../infra/safety/portfolioIdentity.ts";
+import { observeVenueDrawdown } from "../../infra/safety/durableHaltState.ts";
 import { generateCircuitBreakerProof } from "../advanced/circuit-breaker-proof.ts";
 import { RegimeWatcher } from "../../core/regime/watcher.ts";
 import { EvolutionLoop } from "../../core/genome/evolution-loop.ts";
@@ -46,7 +48,6 @@ import {
   runExecutionPreflight,
 } from "../../infra/trading/execution/preflight.ts";
 import { getTrade } from "../../infra/storage/entities/trades.ts";
-import { executeEmergencyLiquidation } from "../../core/safety/emergency-liquidation.ts";
 import { cleanupStalePositions } from "../../core/positions/cleanup.ts";
 import {
   getAutonomousLoopStatus,
@@ -477,8 +478,19 @@ export class GatewayRuntime {
         return { evaluated: false, reason: "No exchange available" };
       }
 
+      const accountIdentity = exchangePortfolioIdentity(context.exchange);
+      if (!accountIdentity) {
+        return { evaluated: false, tripped: false, reason: "Authenticated venue account identity unavailable" };
+      }
       const builder = new PortfolioContextBuilder();
-      const portfolioContext = await builder.buildFromExchange(context.exchange);
+      let portfolioContext: Awaited<ReturnType<PortfolioContextBuilder["buildFromExchange"]>>;
+      try {
+        portfolioContext = await builder.buildFromExchange(context.exchange);
+      } catch {
+        return { evaluated: false, tripped: false, reason: "Venue equity or position marks unavailable" };
+      }
+      const equityObservedAt = new Date().toISOString();
+      const accountPercent = observeVenueDrawdown(accountIdentity, portfolioContext.totalEquity);
 
       const liveData = await computeCircuitBreakerLiveData(
         context.exchange,
@@ -488,7 +500,12 @@ export class GatewayRuntime {
       const runtime = StrategyRuntime.getInstance();
       const portfolioState = runtime.getPortfolioState();
       const drawdown = {
-        basis: "strategy_runtime" as const,
+        basis: "observed_venue_equity" as const,
+        venue: context.exchange.exchangeId,
+        mode: context.exchange.isSandbox ? "paper" as const : "live" as const,
+        observedAt: equityObservedAt,
+        accountPercent,
+        // Diagnostic only. Strategy slots may be running on other accounts.
         strategyRuntimePercent:
           portfolioState.total_capital > 0 &&
           Number.isFinite(portfolioState.portfolio_drawdown_percent)
@@ -501,7 +518,7 @@ export class GatewayRuntime {
       };
 
       const input = {
-        portfolioDrawdownPercent: drawdown.strategyRuntimePercent,
+        portfolioDrawdownPercent: accountPercent,
         maxPortfolioDrawdownPercent: context.config?.riskManagement?.maxDrawdownPercent ?? 15,
         correlationShockPercent: liveData.correlationShockPercent,
         maxCorrelationShockPercent: 15,
@@ -526,6 +543,9 @@ export class GatewayRuntime {
             triggers: result.triggers,
             proof: proof.commitment,
             autoDisarmed: true,
+            drawdown,
+            marketObservedAt: liveData.observedAt,
+            unavailable: result.unavailable,
           },
         });
 
@@ -554,35 +574,31 @@ export class GatewayRuntime {
           },
         });
 
-        // Emergency liquidation: cancel orders + close positions + pause slots
-        let liquidation:
-          | Awaited<ReturnType<typeof executeEmergencyLiquidation>>
-          | { error: string };
-        try {
-          liquidation = await executeEmergencyLiquidation(context.exchange, result.triggers);
-        } catch (liqErr) {
-          logger.error("Emergency liquidation failed", liqErr as Error);
-          liquidation = { error: (liqErr as Error).message };
-        }
-
         return {
-          evaluated: true,
+          evaluated: result.unavailable.length === 0,
           tripped: true,
           triggers: result.triggers,
           proof,
           autoDisarmed: true,
-          liquidation,
+          // A raw equity drop can include withdrawals, and the legacy
+          // emergency path reads account-unscoped local trade/slot records.
+          // Neither is authority to send scheduled liquidation orders.
+          liquidation: { status: "operator_review_required" },
+          marketObservedAt: liveData.observedAt,
+          unavailable: result.unavailable,
           drawdown,
         };
       }
 
       return {
-        evaluated: drawdown.strategyRuntimePercent !== null,
+        evaluated: result.unavailable.length === 0,
         tripped: false,
         triggers: [],
         drawdown,
-        ...(drawdown.strategyRuntimePercent === null
-          ? { reason: "Strategy-runtime drawdown unavailable without a capital baseline" }
+        marketObservedAt: liveData.observedAt,
+        unavailable: result.unavailable,
+        ...(result.unavailable.length > 0
+          ? { reason: `Missing breaker evidence: ${result.unavailable.join(", ")}` }
           : {}),
       };
     });

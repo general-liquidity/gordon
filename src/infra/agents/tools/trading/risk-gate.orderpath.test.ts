@@ -47,6 +47,7 @@ function contextWith(options: { cashUsd: number; holdings?: StubBalance[] }): Go
     }),
     getBalance: async (asset: string) => (asset === "USDT" ? options.cashUsd : 0),
     getPrice: async () => PRICE_USD,
+    getSpread: async () => ({ spreadPercent: 0.1 }),
   };
   return { exchange, broker: null } as unknown as GordonContext;
 }
@@ -134,6 +135,15 @@ afterEach(() => {
 });
 
 describe("evaluateOrderRisk order path", () => {
+  test("missing spread blocks new exposure but not an independently measured reduction", async () => {
+    const ctx = contextWith({ cashUsd: 6_000, holdings: [{ asset: "ETH", total: 0.5 }] });
+    ctx.exchange!.getSpread = async () => { throw new Error("fixture spread missing"); };
+    const added = await evaluateOrderRisk(FEASIBLE_ORDER, ctx);
+    expect(added.approved).toBe(false);
+    expect(added.reason).toContain("liquidity_gap");
+    const reduced = await evaluateOrderRisk({ ...FEASIBLE_ORDER, symbol: "ETHUSDT", side: "SELL" }, ctx);
+    expect(reduced.approved).toBe(true);
+  });
   test("an order inside every limit keeps the size it asked for", async () => {
     const result = await evaluateOrderRisk(FEASIBLE_ORDER, contextWith({ cashUsd: 6_000 }));
 

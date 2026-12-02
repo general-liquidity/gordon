@@ -13,14 +13,16 @@ describe("GatewayRuntime integration", () => {
     const dir = mkdtempSync(join(tmpdir(), "gordon-gateway-gbp-"));
     const persistence = new RuntimePersistence({ baseDir: dir });
     const calls = { prices: 0, spreads: 0 };
+    let gbpTotal = 20;
     const context = {
       userId: "fixture-user",
       config: { permissionMode: "strict", riskManagement: { maxDrawdownPercent: 101 } },
       exchange: {
         exchangeId: "ccxt:kraken",
+        connectionIdentity: "gbp-gateway-test",
         getFullAccountDetails: async () => ({
-          totalUsdtValue: 25,
-          nonZeroBalances: [{ asset: "GBP", total: 20, free: 18, locked: 2 }],
+          totalUsdtValue: gbpTotal * 1.25,
+          nonZeroBalances: [{ asset: "GBP", total: gbpTotal, free: gbpTotal, locked: 0 }],
           valuationMarks: { GBP: { symbol: "GBPUSD", quotePerUnit: 1.25 } },
         }),
         getPrice: async () => {
@@ -38,16 +40,23 @@ describe("GatewayRuntime integration", () => {
     try {
       const runtime = new GatewayRuntime({ sessionRuntimeFactory: factory, resolveContext });
       const handler = (runtime as any).handlers.get("circuit_breaker.evaluate");
-      const report = await handler({
+      const request = {
         meta: createEnvelopeMeta({ sessionId: "gbp-fixture", source: "daemon" }),
         command: { type: "circuit_breaker.evaluate", payload: {} },
-      });
+      };
+      const baseline = await handler(request);
+      expect(baseline.drawdown.accountPercent).toBe(0);
+      gbpTotal = 16;
+      const report = await handler(request);
       expect(report.tripped).toBe(false);
       expect(report.triggers).toEqual([]);
       expect(calls).toEqual({ prices: 0, spreads: 0 });
-      expect(report.drawdown.basis).toBe("strategy_runtime");
+      expect(report.drawdown.basis).toBe("observed_venue_equity");
+      expect(report.drawdown.accountPercent).toBeCloseTo(20);
+      expect(report.drawdown.strategyRuntimePercent).not.toBe(report.drawdown.accountPercent);
       expect(report.drawdown.snapshotTrackerScope).toBe("process");
-      expect(report.evaluated).toBe(report.drawdown.strategyRuntimePercent !== null);
+      expect(report.evaluated).toBe(true);
+      expect(report.unavailable).toEqual([]);
     } finally {
       factory.dispose();
       persistence.close();

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   archiveAndResetHaltState,
   haltStateIntegrityError,
+  observeVenueDrawdown,
   readPortfolioHaltState,
   reloadDurableHaltStateForTesting,
   updatePortfolioHaltState,
@@ -38,6 +39,18 @@ afterEach(() => {
 });
 
 describe("durable portfolio halt state", () => {
+  test("compares venue equity to that account's durable observed peak only", () => {
+    expect(observeVenueDrawdown("kraken:a:live", 0)).toBeNull();
+    expect(observeVenueDrawdown("kraken:a:live", 100)).toBe(0);
+    expect(observeVenueDrawdown("kraken:b:live", 200)).toBe(0);
+    expect(observeVenueDrawdown("kraken:a:paper", 500)).toBe(0);
+    reloadDurableHaltStateForTesting();
+    expect(observeVenueDrawdown("kraken:a:live", 80)).toBe(20);
+    expect(observeVenueDrawdown("kraken:b:live", 160)).toBe(20);
+    expect(observeVenueDrawdown("kraken:a:paper", 400)).toBe(20);
+    expect(observeVenueDrawdown("kraken:a:live", 0)).toBe(100);
+    expect(observeVenueDrawdown("kraken:a:live", Number.NaN)).toBeNull();
+  });
   test("survives an in-memory reset and reload", () => {
     updatePortfolioHaltState("binance:user-a:live", (state) => ({
       ...state,

@@ -13,8 +13,10 @@ import { createModuleLogger } from "../../infra/logger/index.ts";
 const logger = createModuleLogger("circuit-breaker-data");
 
 export interface CircuitBreakerLiveData {
-  correlationShockPercent: number;
-  liquidityGapBps: number;
+  /** null means the information needed for this metric is unavailable. */
+  correlationShockPercent: number | null;
+  liquidityGapBps: number | null;
+  observedAt: string;
 }
 
 /**
@@ -31,22 +33,20 @@ export interface CircuitBreakerLiveData {
 export async function computeCorrelationShock(
   exchange: Exchange,
   positions: OpenPosition[],
-): Promise<number> {
-  if (positions.length <= 1) return 0;
+): Promise<number | null> {
+  const symbols = [...new Set(positions.map((position) => position.symbol))];
+  if (symbols.length <= 1) return 0;
 
   try {
     const tickers = await exchange.get24hrTickers();
     const tickerMap = new Map(tickers.map((t) => [t.symbol, t]));
 
     const changes: number[] = [];
-    for (const pos of positions) {
-      const ticker = tickerMap.get(pos.symbol);
-      if (ticker) {
-        changes.push(ticker.priceChangePercent);
-      }
+    for (const symbol of symbols) {
+      const ticker = tickerMap.get(symbol);
+      if (!ticker || !Number.isFinite(ticker.priceChangePercent)) return null;
+      changes.push(ticker.priceChangePercent);
     }
-
-    if (changes.length <= 1) return 0;
 
     const absChanges = changes.map(Math.abs);
     const avgAbsChange = absChanges.reduce((a, b) => a + b, 0) / absChanges.length;
@@ -72,7 +72,7 @@ export async function computeCorrelationShock(
     logger.warn("Could not compute correlation shock", {
       error: (error as Error).message,
     });
-    return 0;
+    return null;
   }
 }
 
@@ -80,31 +80,29 @@ export async function computeCorrelationShock(
  * Compute average liquidity gap (bid-ask spread) across open positions.
  *
  * Calls exchange.getSpread() for each symbol and returns the average
- * spread in basis points. Gracefully skips symbols where spread data
- * is unavailable.
+ * spread in basis points. Report unavailable rather than averaging an
+ * incomplete set and implicitly declaring the missing positions healthy.
  */
-export async function computeLiquidityGap(exchange: Exchange, symbols: string[]): Promise<number> {
-  if (symbols.length === 0) return 0;
-
-  let totalBps = 0;
-  let count = 0;
-
-  for (const symbol of symbols) {
+export async function computeLiquidityGap(exchange: Exchange, symbols: string[]): Promise<number | null> {
+  const unique = [...new Set(symbols)];
+  if (unique.length === 0) return 0;
+  const values = await Promise.all(unique.map(async (symbol) => {
     try {
       const spread = await exchange.getSpread(symbol);
-      totalBps += spread.spreadPercent * 100; // percent → bps
-      count++;
+      const percent = spread.spreadPercent;
+      return Number.isFinite(percent) && percent >= 0 ? percent * 100 : null;
     } catch {
-      // Exchange may not support getSpread for this symbol — skip
+      return null;
     }
-  }
-
-  return count > 0 ? totalBps / count : 0;
+  }));
+  if (values.some((value) => value === null)) return null;
+  return values.reduce<number>((sum, value) => sum + (value ?? 0), 0) / unique.length;
 }
 
 /**
  * Compute all circuit breaker live data in parallel.
- * Returns defaults (0) on any failure.
+ * Structural zeros are limited to no positions for liquidity and fewer than
+ * two distinct positions for correlation, where those measures do not apply.
  */
 export async function computeCircuitBreakerLiveData(
   exchange: Exchange,
@@ -113,15 +111,9 @@ export async function computeCircuitBreakerLiveData(
   const symbols = positions.map((p) => p.symbol);
 
   const [correlationShockPercent, liquidityGapBps] = await Promise.all([
-    computeCorrelationShock(exchange, positions).catch((err) => {
-      logger.warn("Correlation shock computation failed", { error: (err as Error).message });
-      return 0;
-    }),
-    computeLiquidityGap(exchange, symbols).catch((err) => {
-      logger.warn("Liquidity gap computation failed", { error: (err as Error).message });
-      return 0;
-    }),
+    computeCorrelationShock(exchange, positions),
+    computeLiquidityGap(exchange, symbols),
   ]);
 
-  return { correlationShockPercent, liquidityGapBps };
+  return { correlationShockPercent, liquidityGapBps, observedAt: new Date().toISOString() };
 }

@@ -30,7 +30,6 @@ import type {
 import { checkOrderAdmissibility } from "../../../../core/orders/economic-floor.ts";
 import type { EconomicFloorPolicy, FeeSchedule } from "../../../../core/orders/economic-floor.ts";
 import type { OrderRequest } from "../../../../core/risk-kernel/audit.ts";
-import { StrategyRuntime } from "../../../../core/runtime/engine.ts";
 import { resolveFlag } from "../../../config/flagResolver.ts";
 import { evaluatePreTradeHaltGates } from "../../../safety/preTradeHaltGates.ts";
 import { getGordonContext, type MastraExecutionContext } from "../types.ts";
@@ -39,6 +38,7 @@ import { createModuleLogger } from "../../../logger/index.ts";
 import { evaluateBaselineCircuitBreakers } from "../../../../gateway/circuit-breakers/index.ts";
 import { computeCircuitBreakerLiveData } from "../../../../gateway/circuit-breakers/data-provider.ts";
 import { resolvePortfolioIdentity } from "../../../safety/portfolioIdentity.ts";
+import { observeVenueDrawdown } from "../../../safety/durableHaltState.ts";
 import { isStreakCircuitBreakerEnabled } from "../../../trading/ops/streakCircuitBreaker.ts";
 import {
   sameVenueInstrumentSymbol,
@@ -337,47 +337,6 @@ export async function evaluateOrderRisk(
     agentId: agentId ?? "executor",
   };
 
-  // Baseline circuit breakers (Phase 0 fail-safe controls)
-  const runtime = StrategyRuntime.getInstance();
-  const portfolioState = runtime.getPortfolioState();
-
-  // Compute live circuit breaker data from exchange
-  let correlationShockPercent = 0;
-  let liquidityGapBps = 0;
-
-  if (ctx.exchange && portfolioContext) {
-    try {
-      const liveData = await computeCircuitBreakerLiveData(
-        ctx.exchange,
-        portfolioContext.openPositions,
-      );
-      correlationShockPercent = liveData.correlationShockPercent;
-      liquidityGapBps = liveData.liquidityGapBps;
-    } catch (err) {
-      logger.warn("Could not compute live circuit breaker data, using defaults", {
-        error: (err as Error).message,
-      });
-    }
-  }
-
-  const breaker = evaluateBaselineCircuitBreakers({
-    portfolioDrawdownPercent: portfolioState.portfolio_drawdown_percent,
-    maxPortfolioDrawdownPercent: ctx.config?.riskManagement?.maxDrawdownPercent ?? 15,
-    correlationShockPercent,
-    maxCorrelationShockPercent: 15,
-    liquidityGapBps,
-    maxLiquidityGapBps: 250,
-  });
-
-  if (breaker.open) {
-    return {
-      approved: false,
-      quantity: order.quantity,
-      reason: `Rejected by circuit breaker: ${breaker.triggers.map((t) => t.name).join(", ")}`,
-      warnings: breaker.triggers.map((t) => t.message),
-    };
-  }
-
   // Operator halt gates. Re-evaluated on every order and self-clearing, so a
   // timed cooldown or a recovered equity curve releases without an operator
   // reset. Exposure-reducing orders are exempt: these stop new risk.
@@ -389,6 +348,39 @@ export async function evaluateOrderRisk(
     order.quantity,
     portfolioContext,
   );
+  if (portfolioVenueId !== orderRequest.exchangeId && !exposureReducing) {
+    return {
+      approved: false,
+      quantity: order.quantity,
+      reason: "Rejected: portfolio evidence is for a different order venue.",
+      warnings,
+    };
+  }
+  const haltIdentity = await resolvePortfolioIdentity(
+    portfolioRoute === "exchange" ? { exchange: ctx.exchange } : { broker: ctx.broker },
+  );
+  if (ctx.exchange && portfolioRoute === "exchange" && !exposureReducing && haltIdentity.identity) {
+    const liveData = await computeCircuitBreakerLiveData(ctx.exchange, portfolioContext.openPositions);
+    const breaker = evaluateBaselineCircuitBreakers({
+      portfolioDrawdownPercent: observeVenueDrawdown(haltIdentity.identity, portfolioContext.totalEquity),
+      maxPortfolioDrawdownPercent: ctx.config?.riskManagement?.maxDrawdownPercent ?? 15,
+      correlationShockPercent: liveData.correlationShockPercent,
+      maxCorrelationShockPercent: 15,
+      liquidityGapBps: liveData.liquidityGapBps,
+      maxLiquidityGapBps: 250,
+    });
+    if (breaker.open || breaker.unavailable.length > 0) {
+      const missing = breaker.unavailable.map((name) => `Breaker evidence unavailable: ${name}`);
+      return {
+        approved: false,
+        quantity: order.quantity,
+        reason: breaker.open
+          ? `Rejected by circuit breaker: ${breaker.triggers.map((trigger) => trigger.name).join(", ")}`
+          : `Rejected: ${missing.join("; ")}; refusing new risk.`,
+        warnings: [...breaker.triggers.map((trigger) => trigger.message), ...missing],
+      };
+    }
+  }
   if (ctx.broker && !ctx.broker.isPaper && isStreakCircuitBreakerEnabled()) {
     const unavailableReason =
       "GORDON_STREAK_CIRCUIT_BREAKER has no confirmed broker-close outcome feed";
@@ -402,7 +394,6 @@ export async function evaluateOrderRisk(
     }
     warnings.push(`${unavailableReason}; exposure-reducing broker order remains allowed.`);
   }
-  const haltIdentity = await resolvePortfolioIdentity(ctx);
   if (!haltIdentity.identity) {
     const identityReason = `halt-state portfolio identity unavailable (${haltIdentity.error ?? "unknown reason"})`;
     if (!exposureReducing) {

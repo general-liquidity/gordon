@@ -27,6 +27,8 @@ export interface DurableTradeOutcome {
 export interface PortfolioHaltState {
   streakLastTrippedAtMs: number | null;
   barrierState: AbsorbingBarrierState | null;
+  /** Highest observed venue equity, not a cash-flow-adjusted return series. */
+  venueEquityPeakUsd?: number;
   /** Authenticated, account-scoped observations consumed by the streak gate. */
   recentTradeOutcomes: DurableTradeOutcome[];
 }
@@ -137,6 +139,9 @@ function validPortfolioState(value: unknown): value is PortfolioHaltState {
         Number.isFinite(state.streakLastTrippedAtMs) &&
         state.streakLastTrippedAtMs > 0)) &&
     (state.barrierState === null || validBarrierState(state.barrierState)) &&
+    (state.venueEquityPeakUsd === undefined ||
+      (typeof state.venueEquityPeakUsd === "number" &&
+        Number.isFinite(state.venueEquityPeakUsd) && state.venueEquityPeakUsd > 0)) &&
     (state.recentTradeOutcomes === undefined ||
       (Array.isArray(state.recentTradeOutcomes) &&
         state.recentTradeOutcomes.length <= MAX_DURABLE_TRADE_OUTCOMES &&
@@ -153,6 +158,20 @@ function validPortfolioState(value: unknown): value is PortfolioHaltState {
           );
         })))
   );
+}
+
+/** Record an observed equity peak for precisely one authenticated capital account. */
+export function observeVenueDrawdown(identity: string, equityUsd: number): number | null {
+  if (!identity || !Number.isFinite(equityUsd) || equityUsd < 0 || haltStateIntegrityError()) {
+    return null;
+  }
+  let peak = 0;
+  const written = updatePortfolioHaltState(identity, (state) => {
+    peak = Math.max(state.venueEquityPeakUsd ?? 0, equityUsd);
+    if (peak === 0 || peak === state.venueEquityPeakUsd) return state;
+    return { ...state, venueEquityPeakUsd: peak };
+  });
+  return written && peak > 0 ? ((peak - equityUsd) / peak) * 100 : null;
 }
 
 function load(path: string | null): void {
@@ -287,11 +306,13 @@ export function updatePortfolioHaltState(
     if (path) load(path);
     if (integrityError) return false;
     const current = payload.portfolios[identity] ?? EMPTY_STATE;
-    const nextState = updater({
+    const snapshot = {
       ...current,
       barrierState: current.barrierState ? { ...current.barrierState } : null,
       recentTradeOutcomes: [...current.recentTradeOutcomes],
-    });
+    };
+    const nextState = updater(snapshot);
+    if (nextState === snapshot) return true;
     if (!validPortfolioState(nextState)) return false;
     const next: HaltStatePayload = {
       version: 1,
