@@ -347,6 +347,7 @@ export async function executePlan(
   config: GordonConfig,
   portfolio: PortfolioState,
   userId: string = "system",
+  authorization?: { entryPrice: number; assertEntryAuthorized: () => void },
 ): Promise<ExecutionResult> {
   const placedOrders: PlacedOrder[] = [];
 
@@ -473,6 +474,7 @@ export async function executePlan(
 
   // Handle grid_entry strategy
   if (plan.strategy === "grid_entry" && plan.grid) {
+    if (authorization) return { success: false, error: "The single-entry approval does not authorize grid legs.", orders: [] };
     return await executeGridPlan(client, plan, config, portfolio);
   }
 
@@ -492,8 +494,8 @@ export async function executePlan(
   }
 
   // Step 5: Calculate quantity based on allocation and current price
-  const priceForCalculation =
-    plan.entry.type === "market" || plan.entry.price === null ? currentPrice : plan.entry.price;
+  const priceForCalculation = authorization?.entryPrice ??
+    (plan.entry.type === "market" || plan.entry.price === null ? currentPrice : plan.entry.price);
 
   const totalQuantity = roundQuantity(plan.allocation.amount / priceForCalculation);
 
@@ -526,7 +528,7 @@ export async function executePlan(
 
     let entryOrder: Order;
     try {
-      entryOrder = await placeOrderIdempotent(client, entryOrderParams);
+      entryOrder = await placeOrderIdempotent(client, entryOrderParams, undefined, authorization?.assertEntryAuthorized);
       logger.info("Entry order placed", {
         orderId: entryOrder.orderId,
         symbol: plan.symbol,
@@ -1809,6 +1811,7 @@ export async function placeOrderIdempotent(
   client: Exchange,
   params: OrderParams,
   effect: ExposureEffect = { direction: "INCREASES_EXPOSURE" },
+  assertDispatchAuthorized?: () => void,
 ): Promise<Order> {
   let dispatchParams = params;
   if (params.newClientOrderId) {
@@ -1850,6 +1853,7 @@ export async function placeOrderIdempotent(
     }
   }
 
+  assertDispatchAuthorized?.();
   assertConsentForExposure(client, "executor.place_order_idempotent", effect);
   try {
     return await client.placeOrder(dispatchParams);

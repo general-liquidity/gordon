@@ -121,6 +121,33 @@ export function initDatabase(): Database {
     db.run("ALTER TABLE plans ADD COLUMN routingPolicy TEXT");
   }
 
+  if (!db.query("PRAGMA table_info(plans)").all().some((column) =>
+    (column as { name?: string }).name === "authorizationRevision")) {
+    db.run("ALTER TABLE plans ADD COLUMN authorizationRevision INTEGER NOT NULL DEFAULT 0");
+  }
+  db.run(`
+    CREATE TRIGGER IF NOT EXISTS bump_plan_authorization_revision
+    AFTER UPDATE OF symbol, direction, strategy, allocation, entry, dca, grid,
+      stopLoss, takeProfit, expiresAt, routingPolicy ON plans
+    WHEN OLD.symbol IS NOT NEW.symbol OR OLD.direction IS NOT NEW.direction
+      OR OLD.strategy IS NOT NEW.strategy OR OLD.allocation IS NOT NEW.allocation
+      OR OLD.entry IS NOT NEW.entry OR OLD.dca IS NOT NEW.dca OR OLD.grid IS NOT NEW.grid
+      OR OLD.stopLoss IS NOT NEW.stopLoss OR OLD.takeProfit IS NOT NEW.takeProfit
+      OR OLD.expiresAt IS NOT NEW.expiresAt OR OLD.routingPolicy IS NOT NEW.routingPolicy
+    BEGIN
+      UPDATE plans SET authorizationRevision = OLD.authorizationRevision + 1 WHERE id = NEW.id;
+    END
+  `);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS plan_authorizations (
+      sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+      id TEXT NOT NULL UNIQUE,
+      planId TEXT NOT NULL REFERENCES plans(id),
+      receipt TEXT NOT NULL
+    )
+  `);
+  db.run("CREATE INDEX IF NOT EXISTS plan_authorizations_latest ON plan_authorizations(planId, sequence DESC)");
+
   // Create trades table
   db.run(`
     CREATE TABLE IF NOT EXISTS trades (

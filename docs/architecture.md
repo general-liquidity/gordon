@@ -75,6 +75,16 @@ Only `compute_indicator` and `compute_microstructure` are meta-dispatchers. Safe
 
 Source: [`src/infra/agents/tools/surface/`](../src/infra/agents/tools/surface/).
 
+### Plan entry authorization
+
+An executable single-entry exchange plan needs a current `verify_plan` receipt, then an exact operator acknowledgement in the interactive Gordon runtime. `approve_plan` takes the returned verification ID and a rationale. Re-submit the same request after the operator approves it. Remembered approvals do not apply. Warnings require explicit acknowledgement, and rejected, missing-quote, or hypothetical verification cannot authorize entry. Multi-leg grid/DCA proposals need their own full verifier before they can use this route. Headless/ACP planning remains informational for this workflow.
+
+The receipt binds the revision, account and venue, paper/live environment, thread and active approval epoch, declared risk configuration, verdict, quote and its locally observed time. It expires after at most five minutes or at the plan deadline, whichever comes first. The current receipt is checked again after the independent risk checks and immediately before a fresh order submit. Changing trade content or expiry invalidates the revision, even if a later edit restores the old values. The stored audit receipt does not restore authority after a restart or resume. Operationally independent reductions are not subject to the entry receipt.
+
+`maker_first`, including an unset legacy value, requires a limit entry but does not assert post-only execution or maker pricing. `any` permits a market or limit entry subject to the same controls.
+
+The scheduled exchange breaker separates per-account observed equity drawdown from strategy-slot diagnostics. Missing required market evidence is reported as unavailable. A verified trip disarms execution, but automated liquidation is not authorized by raw account equity or the unscoped legacy trade ledger. New exchange exposure is refused when breaker evidence is unavailable, without declaring an existing position ineligible for reduction on that basis alone.
+
 ## Risk classification
 
 The classifier always evaluates eight base dimensions:

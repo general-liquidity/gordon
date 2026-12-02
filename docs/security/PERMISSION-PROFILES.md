@@ -83,7 +83,8 @@ Inherits everything in `read_only`, **adds** plan/exec against **paper** venues.
 
 | Added tool family | Scope | Disposition |
 |---|---|---|
-| `create_plan`, `approve_plan` | `papertrade.execute` | **Permitted with rationale** — `create_plan` carries a required `rationale` (min 10) |
+| `create_plan` | `papertrade.execute` | **Permitted with rationale** — `create_plan` carries a required `rationale` (min 10) |
+| `approve_plan` | exact operator review | An executable verification ID and one-shot interactive operator approval are required in every profile. A remembered grant cannot approve a plan. |
 | `execute_plan` (paper venue) | `papertrade.execute` | **Always confirmation** — `execute_plan` is in `SAFETY_CRITICAL_PATTERNS`; never trust-auto-approved even on paper |
 | `cancel` (paper) | `papertrade.execute` | **Always confirmation** — `cancel` carries a required `rationale`; deny-list applies |
 | Live execution scopes (`livetrade.execute`) | — | **Not permitted** |

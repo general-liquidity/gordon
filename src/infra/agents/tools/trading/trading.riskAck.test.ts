@@ -1,5 +1,6 @@
 import { describe, expect, test, mock, beforeEach, afterEach } from "bun:test";
 import { RequestContext } from "@mastra/core/request-context";
+import { checkPlanExecutionAuthorization } from "../../../storage/entities/planAuthorizations.ts";
 import type { Plan, PlanStatus } from "../../../../types/plan.ts";
 import { resetAllKillSwitches } from "../../../safety/killSwitches.ts";
 import { resetRateEvents } from "../../../safety/preTradeRateControls.ts";
@@ -61,6 +62,12 @@ mock.module("./risk-gate.ts", () => ({
 import { executePlanTool } from "./trading.ts";
 
 const PLAN_ID = "pln_ack";
+const realPlanAuthorization = checkPlanExecutionAuthorization;
+// Controlled receipt seam for this file's synthetic downstream-gate test.
+mock.module("../../../storage/entities/planAuthorizations.ts", () => ({
+  checkPlanExecutionAuthorization: (...args: Parameters<typeof checkPlanExecutionAuthorization>) =>
+    args[0].id === PLAN_ID ? { receipt: { id: "risk-ack-fixture-receipt" } } : realPlanAuthorization(...args),
+}));
 const RATIONALE = "User confirmed plan, risk-acknowledgement gate regression rationale";
 
 // 10% of a 100k portfolio classifies medium tier and is exactly at the

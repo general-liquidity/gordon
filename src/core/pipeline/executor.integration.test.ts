@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "bun:test";
-import { closeTrade, executePlan } from "./executor.ts";
+import { closeTrade, executePlan, placeOrderIdempotent } from "./executor.ts";
 import type { Exchange, Order, OrderParams } from "../../infra/exchange/index.ts";
 import type { GordonConfig, Plan } from "../../types/index.ts";
 import type { PortfolioState } from "./validator.ts";
@@ -102,6 +102,28 @@ describe("executePlan integration guards", () => {
       expect(result.error).toContain("requires a limit entry");
     }
     expect(adapterCalls).toBe(0);
+  });
+
+  it("rechecks entry authority after order lookup and never resubmits an acknowledged entry", async () => {
+    let active = true;
+    let placed = 0;
+    let recorded: Order | undefined;
+    const request = { symbol: "BTCUSDT", side: "BUY", type: "LIMIT", price: 100, quantity: 1, newClientOrderId: "fixture-entry" } as const;
+    const client = {
+      isSandbox: true,
+      getOrderHistory: async () => {
+        active = false; // scope/deadline changed while the venue read was in flight
+        return recorded ? [recorded] : [];
+      },
+      getOpenOrders: async () => [],
+      placeOrder: async () => { placed++; throw new Error("must not place a fresh order"); },
+    } as unknown as Exchange;
+    const recheck = () => { if (!active) throw new Error("entry authority expired"); };
+    await expect(placeOrderIdempotent(client, request, undefined, recheck)).rejects.toThrow("entry authority expired");
+    expect(placed).toBe(0);
+    recorded = { status: "FILLED", executedQty: 1, clientOrderId: "fixture-entry" } as Order;
+    await expect(placeOrderIdempotent(client, request, undefined, recheck)).resolves.toBe(recorded);
+    expect(placed).toBe(0);
   });
 
   it("blocks when kill switch is tripped", async () => {

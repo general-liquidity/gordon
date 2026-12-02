@@ -66,10 +66,13 @@ import {
   updatePlan,
   createPlan,
   computePlanContentHash,
-  setApprovedContentHash,
   getApprovedContentHash,
   planExpiryError,
 } from "../../../storage/entities/plans.ts";
+import {
+  checkPlanExecutionAuthorization, planApprovalIntentSchema, planAuthorizationScope,
+  savePlanApproval, type PlanApprovalIntent,
+} from "../../../storage/entities/planAuthorizations.ts";
 import { validateTrade } from "../../middleware/guardrails.ts";
 import { listTrades, getTrade } from "../../../storage/entities/trades.ts";
 import {
@@ -1055,7 +1058,7 @@ export const executePlanTool = createTool({
 
       // Guardrails trade validation at the order-construction boundary
       // (allocation cap + quantity/price sanity from middleware/guardrails.ts).
-      const constructionPriceBasis = plan.entry.price ?? referencePrice;
+      const constructionPriceBasis = plan.entry.type === "market" ? exchangePrice! : plan.entry.price!;
       const tradeValidation = validateTrade({
         symbol: plan.symbol,
         side: planSide,
@@ -1095,7 +1098,7 @@ export const executePlanTool = createTool({
       }
 
       const portfolioCtx = await buildClassifierPortfolioContext(ctx);
-      const constitutionEntryPrice = plan.entry.price ?? referencePrice ?? 1;
+      const constitutionEntryPrice = constructionPriceBasis;
       const constitutionNotional = plan.allocation.amount;
       const constitutionProposal = {
         symbol: plan.symbol,
@@ -1163,8 +1166,8 @@ export const executePlanTool = createTool({
             symbol: plan.symbol,
             side: planSide,
             type: plan.entry.type === "market" ? "MARKET" : "LIMIT",
-            quantity: plan.allocation.amount / (plan.entry.price || 1),
-            price: plan.entry.price ?? undefined,
+            quantity: plan.allocation.amount / constructionPriceBasis,
+            price: constructionPriceBasis,
           },
           ctx,
           "executor",
@@ -1196,7 +1199,7 @@ export const executePlanTool = createTool({
             { toolName: "execute_plan" },
           );
         }
-        const approvedQuantity = plan.allocation.amount / (plan.entry.price || 1);
+        const approvedQuantity = plan.allocation.amount / constructionPriceBasis;
         if (Math.abs(riskResult.quantity - approvedQuantity) > 1e-12) {
           return validateToolOutput(
             executePlanOutputSchema,
@@ -1405,11 +1408,20 @@ export const executePlanTool = createTool({
       }
       const dispatchDeadlineError = planExpiryError(currentPlan);
       if (dispatchDeadlineError) return { success: false, error: dispatchDeadlineError };
+      const authorization = checkPlanExecutionAuthorization(currentPlan, planAuthorizationScope(ctx));
+      if ("error" in authorization) return { success: false, error: authorization.error };
+      const ensureCurrentAuthorization = () => {
+        const latestPlan = getPlan(planId);
+        if (!latestPlan || latestPlan.status !== "APPROVED") throw new Error("Plan is no longer approved.");
+        const latest = checkPlanExecutionAuthorization(latestPlan, planAuthorizationScope(ctx));
+        if ("error" in latest) throw new Error(latest.error);
+        if (latest.receipt.id !== authorization.receipt.id) throw new Error("The approved receipt changed during dispatch.");
+      };
       const result = await executePlan(ctx.exchange, plan, ctx.config, {
         totalValue: ctx.portfolioValue,
         availableCash: ctx.availableCash,
         openPositions: getActiveTrades().length,
-      });
+      }, ctx.userId, { entryPrice: constructionPriceBasis, assertEntryAuthorized: ensureCurrentAuthorization });
 
       // Record the submit into the in-process rate window so subsequent
       // execute_plan calls see this order's contribution to the frequency cap.
@@ -1744,13 +1756,11 @@ export const listPlansTool = createTool({
 export const approvePlanTool = createTool({
   id: "approve_plan",
   description:
-    "Approve a draft plan, marking it ready for execution. " +
-    "Use when user says 'approve this plan' or 'looks good, approve it'",
-  inputSchema: z.object({
-    planId: z.string().describe("The ID of the plan to approve"),
-  }),
+    "Record a one-shot operator confirmation of the current verified plan and mark that exact revision ready for execution.",
+  inputSchema: planApprovalIntentSchema,
   outputSchema: approvePlanOutputSchema,
-  execute: async ({ planId }) => {
+  execute: async (raw: PlanApprovalIntent, execContext?: MastraExecutionContext) => {
+    const { planId } = raw;
     const plan = getPlan(planId);
     if (!plan) {
       recordStructuredObservation({
@@ -1771,7 +1781,7 @@ export const approvePlanTool = createTool({
       );
     }
 
-    if (plan.status !== "DRAFT") {
+    if (plan.status !== "DRAFT" && plan.status !== "APPROVED") {
       recordStructuredObservation({
         eventType: "plan.approval_failed",
         workflow: "execution",
@@ -1824,12 +1834,14 @@ export const approvePlanTool = createTool({
       }
     }
 
-    updatePlan(planId, { status: "APPROVED" });
-    // Bind the approval to the trade content as it exists right now. Any
-    // later mutation of trade-relevant fields voids this hash (updatePlan
-    // demotes + clears it) and execute_plan rejects on mismatch.
-    const approvedContentHash = computePlanContentHash(plan);
-    setApprovedContentHash(planId, approvedContentHash);
+    const intent = planApprovalIntentSchema.safeParse(raw);
+    if (!intent.success) return { success: false, error: "A current verification ID and operator rationale are required." };
+    const ctx = getGordonContext(execContext);
+    const scope = planAuthorizationScope(ctx);
+    const decision = ctx && scope ? ctx.runtime?.consumePlanApproval?.(ctx, intent.data) : null;
+    if (!decision) return { success: false, error: "This verification has not received a current explicit operator decision." };
+    const result = savePlanApproval(intent.data, scope, decision);
+    if ("error" in result) return { success: false, error: result.error };
     await emitEvent("plan:approved", { planId });
     recordStructuredObservation({
       eventType: "plan.approved",
@@ -1843,7 +1855,9 @@ export const approvePlanTool = createTool({
       symbol: plan.symbol,
       details: {
         previousStatus: plan.status,
-        approvedContentHash,
+        approvedContentHash: result.receipt.contentHash,
+        verificationId: result.receipt.id,
+        operatorDecisionId: decision.id,
       },
     });
 

@@ -81,8 +81,8 @@ const PAPER_TRADING: PermissionProfile = {
   inheritsFrom: "read_only",
   description: "Adds plan authoring + execution against paper venues. Execution still confirms.",
   addsScopes: ["papertrade.execute"],
-  autoAllowTools: ["create_plan", "approve_plan"],
-  alwaysConfirmTools: ["execute_plan", "cancel"],
+  autoAllowTools: ["create_plan"],
+  alwaysConfirmTools: ["approve_plan", "execute_plan", "cancel"],
 };
 
 /**

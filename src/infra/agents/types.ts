@@ -20,6 +20,11 @@ export interface GordonRuntimeAccess {
   sessionId?: string;
   resourceId?: string;
   threadId?: string;
+  getApprovalAuthority?: (context: GordonContext) => string | null;
+  consumePlanApproval?: (
+    context: GordonContext,
+    input: import("../storage/entities/planAuthorizations.ts").PlanApprovalIntent,
+  ) => import("../storage/entities/planAuthorizations.ts").PlanHumanDecision | null;
   evaluateToolAccess: (
     toolName: string,
     context: GordonContext,

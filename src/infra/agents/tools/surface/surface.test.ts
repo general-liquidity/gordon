@@ -126,7 +126,7 @@ describe("Agent tools — input schema accepts canonical examples", () => {
         rationale: "valid test rationale",
       },
       verify_plan: { planId: "plan-x" },
-      approve_plan: { planId: "plan-x", rationale: "valid test rationale" },
+      approve_plan: { planId: "plan-x", verificationId: "6df78fc8-cd17-4bcc-ac61-1b88a13ab90f", rationale: "valid test rationale" },
       execute_plan: { planId: "plan-x", rationale: "valid test rationale" },
       cancel: { target: "order", id: "ord-1", symbol: "BTC/USDT", reason: "valid test reason" },
       backtest: { strategyId: "support_bounce", symbol: "BTC/USDT" },

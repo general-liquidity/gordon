@@ -18,7 +18,12 @@ import { getGordonContext, type MastraExecutionContext } from "../types.ts";
 import {
   createPlan as dbCreatePlan,
   getPlan as dbGetPlan,
+  planExpiryError,
 } from "../../../storage/entities/plans.ts";
+import {
+  beginPlanVerification, completePlanVerification, planApprovalIntentSchema,
+  planAuthorizationScope, type PlanApprovalIntent,
+} from "../../../storage/entities/planAuthorizations.ts";
 import {
   approvePlanTool as implApprovePlan,
   executePlanTool as implExecutePlan,
@@ -528,9 +533,8 @@ export const createPlanTool = createTool({
 export const verifyPlanTool = createTool({
   id: "verify_plan",
   description: [
-    "Run the safety stack on a Plan: 15-dim risk classifier (8 base + 7 optional) + permission",
-    "engine + venue/account feasibility. Returns approve / conditional /",
-    "reject + structured reasons.",
+    "Run venue-account and risk-kernel checks on a typed plan. Returns a verdict",
+    "and, in the interactive runtime, a short-lived verification ID for operator review.",
     "",
     "MANDATORY before approve_plan + execute_plan. Plans that haven't been",
     "verified should never reach execution.",
@@ -573,6 +577,8 @@ export const verifyPlanTool = createTool({
   }),
   outputSchema: z.object({
     planId: z.string(),
+    verificationId: z.string().uuid().optional(),
+    verificationExpiresAt: z.string().optional(),
     verdict: z.enum(["approve", "conditional", "reject"]),
     riskTier: z.enum(["low", "medium", "high", "critical"]),
     constitutionViolations: z.array(z.unknown()),
@@ -604,23 +610,35 @@ export const verifyPlanTool = createTool({
     execContext?: MastraExecutionContext,
   ) => {
     const plan = dbGetPlan(args.planId);
+    const reject = (summary: string) => ({
+      planId: args.planId, verdict: "reject" as const, riskTier: "critical" as const,
+      constitutionViolations: [], recommendation: "block", summary,
+    });
     if (!plan) {
-      return {
-        planId: args.planId,
-        verdict: "reject" as const,
-        riskTier: "critical" as const,
-        constitutionViolations: [],
-        recommendation: "block",
-        summary: `Plan not found: ${args.planId}`,
-      };
+      return reject(`Plan not found: ${args.planId}`);
     }
     const ctx = getGordonContext(execContext);
-    const quantity =
-      plan.allocation.amount /
-      Math.max(
-        plan.entry.price ?? (await ctx?.exchange?.getPrice(plan.symbol).catch(() => 1)) ?? 1,
-        1e-9,
-      );
+    const expiry = planExpiryError(plan);
+    if (expiry) return reject(expiry);
+    const scope = args.portfolioOverrideUsd ? null : planAuthorizationScope(ctx);
+    const receipt = scope ? beginPlanVerification(plan, scope) : null;
+    if (scope && !receipt) return reject("The plan revision changed or it is not reviewable. Reload before verifying.");
+    const marketPrice = await ctx?.exchange?.getPrice(plan.symbol).catch(() => undefined);
+    const quote = typeof marketPrice === "number" && Number.isFinite(marketPrice) && marketPrice > 0
+      ? { price: marketPrice, observedAt: Date.now() } : undefined;
+    const routingConflict = planRoutingError(plan);
+    if (routingConflict) {
+      if (receipt) completePlanVerification(receipt, { verdict: "reject", warnings: [routingConflict], quote });
+      return reject(routingConflict);
+    }
+    if (receipt && (plan.grid || plan.dca?.length)) {
+      return reject("Multi-leg verification is unavailable. Use a single entry or the separately governed reduction route.");
+    }
+    const pricingBasis = plan.entry.type === "market" ? quote?.price : plan.entry.price;
+    const quantity = pricingBasis && pricingBasis > 0 ? plan.allocation.amount / pricingBasis : 0;
+    if (!Number.isFinite(quantity) || quantity <= 0 || (receipt && !quote)) {
+      return reject("Required quote or positive plan size is unavailable. No executable verification was issued.");
+    }
     // When the operator asked for a hypothetical-portfolio evaluation,
     // shadow the live ctx.portfolioValue / availableCash via the same
     // proxy compute_risk uses.
@@ -633,7 +651,7 @@ export const verifyPlanTool = createTool({
         side: plan.direction === "long" ? "BUY" : "SELL",
         type: plan.entry.type === "limit" ? "LIMIT" : "MARKET",
         quantity,
-        price: plan.entry.price,
+        price: pricingBasis,
         stopLoss: plan.stopLoss.price,
         takeProfit: plan.takeProfit.map((tp: { price: number }) => tp.price),
       },
@@ -643,15 +661,13 @@ export const verifyPlanTool = createTool({
       reason?: string;
       warnings?: string[];
       error?: string;
+      sizeAdjusted?: boolean;
     };
 
-    const approved = result.approved === true;
+    const approved = result.approved === true && !result.sizeAdjusted;
     const warnings = [...(result.warnings ?? [])];
 
-    const routingConflict = planRoutingError(plan);
-    if (routingConflict) {
-      warnings.push(`ROUTING_VIOLATION: ${routingConflict}`);
-    }
+    if (result.sizeAdjusted) warnings.push("The risk kernel requires a new size. Revise this plan and verify the replacement.");
 
     // Source-chain check: did this session actually fetch data for the
     // plan's symbol in the last 4h? Soft warning, not a block — the
@@ -686,27 +702,29 @@ export const verifyPlanTool = createTool({
 
     const { verdict, riskTier } = resolveVerifyVerdict({
       hasError: Boolean(result.error),
-      approved: approved && !routingConflict,
+      approved,
       reasonCount: warnings.length,
     });
 
     const baseSummary =
       result.reason ??
       result.error ??
-      routingConflict ?? "Verify complete.";
+      "Verify complete.";
+
+    const currentScope = receipt ? planAuthorizationScope(ctx) : null;
+    const completed = receipt && currentScope?.epoch === receipt.scope.epoch && currentScope.policyHash === receipt.scope.policyHash
+      ? completePlanVerification(receipt, { verdict, warnings, quote }) : null;
+    if (receipt && !completed) return reject("Verification was interrupted, expired, or superseded. Run it again.");
+    const informationOnly = !completed ? " This result is informational and cannot authorize execution." : "";
 
     return {
       planId: args.planId,
+      ...(completed && { verificationId: completed.id, verificationExpiresAt: new Date(completed.expiresAt).toISOString() }),
       verdict,
       riskTier,
       constitutionViolations: warnings as unknown[],
-      recommendation:
-        verdict === "approve"
-          ? "auto_approve"
-          : verdict === "conditional"
-            ? "prompt_user"
-            : "block",
-      summary: decay.ran ? baseSummary : `${baseSummary} ${decay.note}`,
+      recommendation: completed && verdict !== "reject" ? "prompt_user" : "block",
+      summary: (decay.ran ? baseSummary : `${baseSummary} ${decay.note}`) + informationOnly,
       decay: {
         ran: decay.ran,
         missingInputs: [...decay.missingInputs],
@@ -730,21 +748,14 @@ export const approvePlanTool = createTool({
   id: "approve_plan",
   description: [
     "Approve a Plan for execution. Transitions Plan state DRAFT → APPROVED.",
-    "Required: rationale (≥10 chars) explaining WHY the operator approved",
-    "this particular Plan, especially when verify_plan returned conditional",
-    "or reject (override path — operator takes responsibility).",
+    "Use the exact current verification ID. The operator must approve this specific request",
+    "through the runtime approval dialog, including the recorded warnings if conditional.",
+    "Rejected or unavailable verification cannot be overridden.",
     "",
     "When approving despite a non-auto-approve verify_plan verdict, this",
     "tool ALSO writes a RULE_OVERRIDE audit event for adherence reporting.",
   ].join("\n"),
-  inputSchema: z.object({
-    planId: z.string(),
-    rationale: z.string().min(10),
-    overrideVerifyVerdict: z
-      .boolean()
-      .optional()
-      .describe("Set true when approving despite verify_plan returning conditional/reject."),
-  }),
+  inputSchema: planApprovalIntentSchema,
   outputSchema: z.object({
     success: z.boolean(),
     planId: z.string(),
@@ -753,16 +764,16 @@ export const approvePlanTool = createTool({
     error: z.string().optional(),
   }),
   execute: async (
-    args: { planId: string; rationale: string; overrideVerifyVerdict?: boolean },
+    args: PlanApprovalIntent,
     execContext?: MastraExecutionContext,
   ) => {
     try {
       const result = (await (implApprovePlan.execute as any)(
-        { planId: args.planId },
+        args,
         execContext,
       )) as { success?: boolean; error?: string };
 
-      if (args.overrideVerifyVerdict) {
+      if (result.success && args.overrideVerifyVerdict) {
         auditLog.record(
           "operator",
           "RULE_OVERRIDE" as Parameters<typeof auditLog.record>[1],
@@ -775,7 +786,7 @@ export const approvePlanTool = createTool({
       return {
         success: Boolean(result.success ?? !result.error),
         planId: args.planId,
-        overrideRecorded: args.overrideVerifyVerdict ?? false,
+        overrideRecorded: result.success === true && args.overrideVerifyVerdict === true,
         error: result.error,
       };
     } catch (err) {

@@ -15,6 +15,16 @@ import {
 import { resetAllKillSwitches } from "../../../safety/killSwitches.ts";
 import { resetSessionWipRegistryForTesting } from "../../../safety/wipSessionRegistry.ts";
 import { approvePlanTool, executePlanTool } from "./trading.ts";
+import { verifyPlanTool } from "../surface/plan.ts";
+import { getGordonContext } from "../types.ts";
+import {
+  beginPlanVerification, checkPlanExecutionAuthorization, completePlanVerification,
+  planApprovalReview, planAuthorizationScope, readLatestPlanAuthorization, type PlanApprovalIntent,
+} from "../../../storage/entities/planAuthorizations.ts";
+import { PermissionEngine } from "../../../../runtime/permissions/PermissionEngine.ts";
+import { RuntimeStore } from "../../../../runtime/state/RuntimeStore.ts";
+import { createDefaultRuntimeSessionState } from "../../../../runtime/state/SessionState.ts";
+import { evaluateRuntimeToolPolicy } from "../../../../runtime/tools/ToolPolicy.ts";
 
 const dbPath = join(tmpdir(), `gordon-trading-binding-${process.pid}-${Date.now()}.db`);
 
@@ -52,6 +62,7 @@ beforeEach(() => {
 });
 
 const RATIONALE = "User confirmed plan, entry trigger hit, no regime conflict";
+const engine = new PermissionEngine(new RuntimeStore(createDefaultRuntimeSessionState("approval-binding-fixture")));
 
 function planFixture(
   overrides: Partial<Omit<Plan, "id" | "createdAt">> = {},
@@ -73,11 +84,12 @@ function planFixture(
 }
 
 function makeExecContext(
-  options: { quote?: number; portfolioValue?: number; maxAllocationPerTrade?: number } = {},
+  options: { quote?: number; portfolioValue?: number; maxAllocationPerTrade?: number; account?: string; thread?: string } = {},
 ) {
   const requestContext = new RequestContext();
   requestContext.set("exchange", {
     exchangeId: "binance",
+    connectionIdentity: options.account ?? "approval-binding-fixture",
     displayName: "Mock Binance",
     isSandbox: true,
     getPrice: async () => options.quote ?? 50_000,
@@ -92,7 +104,7 @@ function makeExecContext(
         updateTime: Date.now(),
       },
       totalUsdtValue: options.portfolioValue ?? 100_000,
-      nonZeroBalances: [],
+      nonZeroBalances: [{ asset: "USDT", free: 50_000, locked: 0, total: 50_000 }],
     }),
     get24hrTickers: async () => [],
     getSpread: async () => ({
@@ -111,18 +123,49 @@ function makeExecContext(
   });
   requestContext.set("portfolioValue", options.portfolioValue ?? 100_000);
   requestContext.set("availableCash", 50_000);
+  requestContext.set("userId", "operator-fixture");
+  requestContext.set("threadId", options.thread ?? "approval-fixture-thread");
+  requestContext.set("runtime", {
+    runtimeId: "approval-binding-fixture",
+    getApprovalAuthority: (context: Parameters<PermissionEngine["captureAuthority"]>[0]) => engine.captureAuthority(context),
+    consumePlanApproval: engine.consumePlanApproval.bind(engine),
+  });
   return { requestContext };
 }
 
-async function approve(planId: string) {
+async function submitApproval(input: PlanApprovalIntent, ctx = makeExecContext()) {
   return await (
     approvePlanTool as unknown as {
       execute: (
-        input: { planId: string },
+        input: PlanApprovalIntent,
         ctx: unknown,
       ) => Promise<{ success: boolean; error?: string }>;
     }
-  ).execute({ planId }, makeExecContext());
+  ).execute(input, ctx);
+}
+
+async function authorize(planId: string, verificationId: string, ctx = makeExecContext()) {
+  const input = { planId, verificationId, rationale: RATIONALE, overrideVerifyVerdict: true };
+  const gordon = getGordonContext(ctx)!;
+  const policy = await evaluateRuntimeToolPolicy("approve_plan", gordon);
+  const evaluation = await engine.evaluate("approve_plan", gordon, policy, input);
+  if (!evaluation.request || evaluation.status !== "pending") throw new Error(evaluation.reason);
+  const operatorDecision = engine.approve(evaluation.request.id, { actor: "test-operator", persist: true });
+  expect(operatorDecision?.decisionSource).toBe("human");
+  expect(engine.listRules().some((rule) => rule.toolName === "approve_plan")).toBe(false);
+  return submitApproval(input, ctx);
+}
+
+async function approve(planId: string) {
+  const ctx = makeExecContext();
+  const plan = getPlan(planId)!;
+  const scope = planAuthorizationScope(getGordonContext(ctx))!;
+  const verification = beginPlanVerification(plan, scope);
+  if (!verification) return submitApproval({ planId, verificationId: crypto.randomUUID(), rationale: RATIONALE }, ctx);
+  completePlanVerification(verification, {
+    verdict: "approve", warnings: [], quote: { price: 50_000, observedAt: Date.now() },
+  });
+  return authorize(planId, verification.id, ctx);
 }
 
 async function exec(planId: string, ctxOptions: Parameters<typeof makeExecContext>[0] = {}) {
@@ -137,6 +180,27 @@ async function exec(planId: string, ctxOptions: Parameters<typeof makeExecContex
 }
 
 describe("approve_plan content binding", () => {
+  test("real verification records quote, policy, and a one-shot human approval; narration is not approval", async () => {
+    const plan = createPlan(planFixture());
+    const ctx = makeExecContext();
+    const verify = verifyPlanTool.execute as (args: { planId: string }, context: unknown) => Promise<{ verificationId: string; verdict: string }>;
+    const verification = await verify({ planId: plan.id }, ctx);
+    const { verificationId } = verification;
+    expect(verificationId).toBeDefined();
+    expect(verification.verdict).not.toBe("reject");
+    const premature = await submitApproval({ planId: plan.id, verificationId, rationale: RATIONALE, overrideVerifyVerdict: true }, ctx);
+    expect(premature.error).toContain("explicit operator decision");
+    const result = await authorize(plan.id, verificationId, ctx);
+    expect(result.success).toBe(true);
+    const stored = readLatestPlanAuthorization(plan.id)!;
+    expect(stored.id).toBe(verificationId);
+    expect(stored.quote?.price).toBe(50_000);
+    expect(stored.approval?.actor).toBe("test-operator");
+    expect(stored.scope.policyHash).toHaveLength(64);
+    expect(checkPlanExecutionAuthorization(getPlan(plan.id)!, planAuthorizationScope(getGordonContext(ctx)))).toHaveProperty("receipt");
+    const repeated = await submitApproval({ planId: plan.id, verificationId, rationale: RATIONALE, overrideVerifyVerdict: true }, ctx);
+    expect(repeated.success).toBe(false);
+  });
   test("rejects an expired plan without waiting for periodic expiry cleanup", async () => {
     const plan = createPlan(planFixture({ expiresAt: new Date(Date.now() - 10_000).toISOString() }));
     const result = await approve(plan.id);
@@ -151,9 +215,62 @@ describe("approve_plan content binding", () => {
     const stored = getApprovedContentHash(plan.id);
     expect(stored).toBe(computePlanContentHash(getPlan(plan.id)!));
   });
+
+  test("reject and unavailable verification never become an approval; hypothetical checks issue no new verification", async () => {
+    const plan = createPlan(planFixture());
+    const ctx = makeExecContext({ quote: Number.NaN });
+    const scope = planAuthorizationScope(getGordonContext(ctx))!;
+    const run = verifyPlanTool.execute as (args: { planId: string; portfolioOverrideUsd?: number }, context: unknown) => Promise<{ verificationId?: string; verdict: string }>;
+    const unavailable = await run({ planId: plan.id }, ctx);
+    expect(unavailable).toMatchObject({ verdict: "reject" });
+    expect(unavailable.verificationId).toBeUndefined();
+    const stored = readLatestPlanAuthorization(plan.id)!;
+    expect(stored.verdict).toBe("unavailable");
+    expect(planApprovalReview({ planId: plan.id, verificationId: stored.id, rationale: RATIONALE }, scope))
+      .toMatchObject({ error: "Required plan verification evidence is unavailable." });
+    const hypothetical = await run({ planId: plan.id, portfolioOverrideUsd: 200_000 }, makeExecContext());
+    expect(hypothetical.verificationId).toBeUndefined();
+    expect(readLatestPlanAuthorization(plan.id)?.id).toBe(stored.id);
+    const next = beginPlanVerification(plan, scope)!;
+    completePlanVerification(next, { verdict: "reject", warnings: ["fixture risk rejection"], quote: { price: 50_000, observedAt: Date.now() } });
+    expect(planApprovalReview({ planId: plan.id, verificationId: next.id, rationale: RATIONALE, overrideVerifyVerdict: true }, scope))
+      .toMatchObject({ error: "Verification rejected this plan. Rejected verification cannot authorize a trade." });
+  });
 });
 
 describe("execute_plan content binding", () => {
+  test("a receipt is scoped to account, thread, mode, strategy policy and deadline", async () => {
+    const plan = createPlan(planFixture());
+    expect((await approve(plan.id)).success).toBe(true);
+    const stored = readLatestPlanAuthorization(plan.id)!;
+    const approved = getPlan(plan.id)!;
+    for (const altered of [
+      { ...stored.scope, account: "different account" },
+      { ...stored.scope, venue: "different venue" },
+      { ...stored.scope, thread: "different thread" },
+      { ...stored.scope, mode: "live" as const },
+      { ...stored.scope, policyHash: "different policy" },
+    ]) {
+      expect(checkPlanExecutionAuthorization(approved, altered)).toMatchObject({ error: expect.stringContaining("does not cover") });
+    }
+    expect(checkPlanExecutionAuthorization(approved, stored.scope, stored.expiresAt)).toMatchObject({ error: expect.stringContaining("verification expired") });
+    // Same thread and account after a runtime resume still have new authority.
+    engine.resetTransientAuthority("test interruption and resume");
+    const reloadedScope = planAuthorizationScope(getGordonContext(makeExecContext()))!;
+    expect(checkPlanExecutionAuthorization(approved, reloadedScope)).toMatchObject({ error: expect.stringContaining("does not cover") });
+    expect(readLatestPlanAuthorization(plan.id)?.approval?.actor).toBe("test-operator");
+  });
+
+  test("reverting a content revision does not resurrect an earlier approval", async () => {
+    const plan = createPlan(planFixture());
+    expect((await approve(plan.id)).success).toBe(true);
+    const stored = readLatestPlanAuthorization(plan.id)!;
+    updatePlan(plan.id, { stopLoss: { price: 48_000 } });
+    updatePlan(plan.id, { stopLoss: plan.stopLoss, status: "APPROVED" });
+    const sameContent = getPlan(plan.id)!;
+    expect(computePlanContentHash(sameContent)).toBe(stored.contentHash);
+    expect(checkPlanExecutionAuthorization(sameContent, stored.scope)).toMatchObject({ error: expect.stringContaining("revision changed") });
+  });
   test("expired approval cannot execute even if APPROVED has not been cleaned up", async () => {
     const plan = createPlan(planFixture());
     expect((await approve(plan.id)).success).toBe(true);
@@ -206,6 +323,14 @@ describe("execute_plan content binding", () => {
     const result = await exec(plan.id);
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/no recorded approval content hash/i);
+  });
+
+  test("a legacy matching hash without an operator receipt cannot pass the execution authority check", () => {
+    const plan = createPlan(planFixture({ status: "APPROVED" }));
+    getDatabase().prepare("UPDATE plans SET approvedContentHash = ? WHERE id = ?")
+      .run(computePlanContentHash(plan), plan.id);
+    const scope = planAuthorizationScope(getGordonContext(makeExecContext()))!;
+    expect(checkPlanExecutionAuthorization(plan, scope)).toMatchObject({ error: expect.stringContaining("No recorded verification") });
   });
 });
 

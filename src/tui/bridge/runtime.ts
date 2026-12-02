@@ -749,7 +749,7 @@ async function streamResponse(
                 approval.toolName,
                 (approval as any).args,
               );
-              if (quickResult?.decision === "allow") {
+              if (quickResult?.decision === "allow" && approval.toolName !== "approve_plan") {
                 runtime.approvePendingRequest(approval.id, {
                   persist: false,
                   actor: "permission-rule",
@@ -974,7 +974,7 @@ async function handleApproval(
         setState,
         "gordon",
         result
-          ? `\u2713 Approved: ${result.toolName}${persist ? " (persisted)" : ""}`
+          ? `\u2713 Approved: ${result.toolName}${persist && result.toolName !== "approve_plan" ? " (persisted)" : ""}`
           : `No pending approval: ${requestId}`,
         "approval",
       );
@@ -1033,8 +1033,8 @@ export function handleApprovalDecision(
     runtime.denyPendingRequest(approvalId, { actor: "user" });
     addMessage(setState, "gordon", "\u2717 Denied.", "approval");
   } else {
-    const persist = decision === "always";
-    runtime.approvePendingRequest(approvalId, {
+    const persist = decision === "always" && approval?.toolName !== "approve_plan";
+    const resolved = runtime.approvePendingRequest(approvalId, {
       persist,
       actor: "user",
       scope: persist ? "session" : undefined,
@@ -1042,7 +1042,7 @@ export function handleApprovalDecision(
     addMessage(
       setState,
       "gordon",
-      `\u2713 Approved${persist ? " (always for this tool)" : ""}.`,
+      resolved ? `\u2713 Approved${persist ? " (always for this tool)" : ""}.` : "No current approval. Request a fresh review.",
       "approval",
     );
   }

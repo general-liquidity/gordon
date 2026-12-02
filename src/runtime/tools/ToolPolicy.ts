@@ -18,7 +18,7 @@ export interface RuntimeToolPolicyDecision {
 }
 
 function getApprovalClass(spec: RuntimeToolSpec): RuntimeApprovalClass {
-  if (spec.permissionScope === "transfer.execute") {
+  if (spec.id === "approve_plan" || spec.permissionScope === "transfer.execute") {
     return "always_require_human";
   }
   if (spec.permissionScope === "livetrade.execute" || spec.permissionScope === "wallet.write") {

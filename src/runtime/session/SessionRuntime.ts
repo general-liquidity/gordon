@@ -676,6 +676,13 @@ export class SessionRuntime {
       sessionId: session.sessionId,
       resourceId: session.resourceId,
       threadId: session.threadId,
+      getApprovalAuthority: (context) => {
+        const active = this.runtimeStore.getState().session;
+        if (active.threadId !== session.threadId || active.resourceId !== session.resourceId ||
+            active.sessionId !== session.sessionId) return null;
+        return this.permissionEngine.captureAuthority(context);
+      },
+      consumePlanApproval: (context, intent) => this.permissionEngine.consumePlanApproval(context, intent),
       evaluateToolAccess: (toolName, context, args) =>
         this.evaluateToolAccess(toolName, context, args),
       refreshPlugins: async () => {

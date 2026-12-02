@@ -3,6 +3,10 @@ import { createHash, randomUUID } from "node:crypto";
 import type { GordonContext } from "../../infra/agents/types.ts";
 import { emitHook, runHooks } from "../../infra/hooks/engine.ts";
 import { exchangePortfolioIdentity } from "../../infra/safety/portfolioIdentity.ts";
+import {
+  planApprovalIntentSchema, planApprovalReview, planAuthorizationScope,
+  type PlanApprovalIntent, type PlanHumanDecision,
+} from "../../infra/storage/entities/planAuthorizations.ts";
 import type {
   RuntimeApprovalRequest,
   RuntimeApprovalRule,
@@ -219,6 +223,7 @@ export class PermissionEngine {
     (input: PermissionHookInput) => PermissionHookDecision | Promise<PermissionHookDecision>
   > = [defaultClassifier];
   private readonly approvalArgs = new Map<string, unknown>();
+  private readonly approvedPlanDecisions = new Map<string, RuntimeApprovalRequest>();
   private readonly brokerConnectionIds = new WeakMap<object, string>();
   private operatorRules: RuntimeApprovalRule[] = [];
   private authorityEpoch = randomUUID();
@@ -238,6 +243,7 @@ export class PermissionEngine {
     this.authorityEpoch = randomUUID();
     this.authorityScope = undefined;
     this.approvalArgs.clear();
+    this.approvedPlanDecisions.clear();
     const { pending, recent, rules } = this.runtimeStore.getState().approvals;
     const pendingIds = new Set(pending.map((item) => item.id));
     const decidedAt = new Date().toISOString();
@@ -281,6 +287,19 @@ export class PermissionEngine {
 
   isCurrentAuthority(epoch: string): boolean {
     return this.authorityEpoch === epoch;
+  }
+
+  consumePlanApproval(context: GordonContext, intent: PlanApprovalIntent): PlanHumanDecision | null {
+    const scope = planAuthorizationScope(context);
+    if (!scope || !this.isCurrentAuthority(scope.epoch)) return null;
+    const fingerprint = hashApprovalArgs(intent);
+    const decision = this.approvedPlanDecisions.get(fingerprint);
+    if (!decision?.decidedAt || !decision.actor || decision.decisionSource !== "human") return null;
+    this.approvedPlanDecisions.delete(fingerprint);
+    return {
+      id: decision.id, actor: decision.actor, at: Date.parse(decision.decidedAt), rationale: intent.rationale,
+      acknowledgedWarnings: intent.overrideVerifyVerdict === true,
+    };
   }
 
   registerHook(
@@ -347,6 +366,41 @@ export class PermissionEngine {
     }
 
     const matchingRule = this.findMatchingRule(tool, toolName, runtimeState.approvals.rules);
+
+    // A trade-plan review is an actual one-shot operator action, not an ordinary
+    // remembered tool grant. Only an interactive runtime with this capability
+    // can confirm it. Hook allows, saved rules, and model-supplied actor fields
+    // cannot satisfy it.
+    if (toolName === "approve_plan") {
+      const denyingRule = this.findMatchingRule(tool, toolName, runtimeState.approvals.rules.filter((rule) => rule.decision === "deny"));
+      if (denyingRule) {
+        return { status: "blocked", source: "rule", rule: denyingRule, reason: "Plan approval is denied by operator policy." };
+      }
+      if (!context.runtime?.consumePlanApproval) {
+        return { status: "blocked", source: "policy", reason: "Plan approval requires the interactive Gordon runtime." };
+      }
+      const parsed = planApprovalIntentSchema.safeParse(args);
+      if (!parsed.success) return { status: "blocked", source: "policy", reason: "An explicit current verification ID and rationale are required." };
+      const intent = parsed.data;
+      const review = planApprovalReview(intent, planAuthorizationScope(context));
+      if ("error" in review) return { status: "blocked", source: "policy", reason: review.error };
+      const { receipt, plan } = review;
+      const warning = receipt.warnings.length ? ` Warnings: ${receipt.warnings.join(" | ")}` : "";
+      const accountTag = createHash("sha256").update(receipt.scope.account).digest("hex").slice(0, 12);
+      const terms = `Plan ${plan.id} rev ${receipt.revision} on ${receipt.scope.venue}/${receipt.scope.mode} account ${accountTag}: ` +
+        `${plan.direction} ${plan.symbol}, ${plan.allocation.amount} ${plan.allocation.currency}, ` +
+        `${plan.entry.type}${plan.entry.price ? ` ${plan.entry.price}` : ""}, stop ${plan.stopLoss.price}, ` +
+        `targets ${plan.takeProfit.map((target) => target.price).join(", ") || "none"}. ` +
+        `Verification ${receipt.id}, verdict ${receipt.verdict}; valid until ${new Date(receipt.expiresAt).toISOString()}. ` +
+        `Operator rationale: ${intent.rationale}.${warning}`;
+      const approvalHook = await this.runPreApprovalHook(toolName, tool.riskClass, terms, intent);
+      if (!this.isCurrentAuthority(authority)) return staleAuthority();
+      if (approvalHook.blocked) return { status: "blocked", source: "hook", reason: approvalHook.reason };
+      const issued = this.approvedPlanDecisions.get(hashApprovalArgs(intent));
+      if (issued) return { status: "allowed", source: "human", request: issued };
+      const request = this.queueRequest(toolName, tool, "always_require_human", context, runtimeState, terms, intent);
+      return { status: "pending", source: "policy", request, reason: terms };
+    }
     // Safety-critical deny-list precedes persisted *allow* rules: a broad or
     // wildcard `allow` rule must NOT auto-allow a deny-listed tool (place_order,
     // execute_trade, cancel_*, wallet_transfer, …). Such tools always require
@@ -558,6 +612,8 @@ export class PermissionEngine {
     if (!pending) {
       return null;
     }
+    const exactPlanApproval = pending.toolName === "approve_plan";
+    if (exactPlanApproval && options.actor === "permission-rule") return null;
 
     const approved: RuntimeApprovalRequest = {
       ...pending,
@@ -567,7 +623,7 @@ export class PermissionEngine {
       decidedAt: new Date().toISOString(),
     };
 
-    if (options.persist) {
+    if (options.persist && !exactPlanApproval) {
       this.upsertRule({
         id: randomUUID(),
         toolName: approved.toolName,
@@ -587,10 +643,19 @@ export class PermissionEngine {
       approved.permissionScope,
     );
     const args = this.approvalArgs.get(approved.id);
+    if (exactPlanApproval) {
+      const intent = planApprovalIntentSchema.safeParse(args);
+      if (!intent.success) return null;
+      this.approvedPlanDecisions.set(hashApprovalArgs(intent.data), approved);
+      if (this.approvedPlanDecisions.size > 50) {
+        const oldest = this.approvedPlanDecisions.keys().next().value;
+        if (oldest !== undefined) this.approvedPlanDecisions.delete(oldest);
+      }
+    }
     this.resolvePendingRequest(approved);
     emitHook("PostApproval", {
       action: approved.toolName,
-      decision: options.persist ? "always" : "once",
+      decision: options.persist && !exactPlanApproval ? "always" : "once",
       args,
     });
     return approved;

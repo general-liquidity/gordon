@@ -1,5 +1,6 @@
 import { describe, expect, test, mock, beforeEach, afterEach } from "bun:test";
 import { RequestContext } from "@mastra/core/request-context";
+import { checkPlanExecutionAuthorization } from "../../../storage/entities/planAuthorizations.ts";
 import type { Plan, PlanStatus } from "../../../../types/plan.ts";
 import { resetAllKillSwitches } from "../../../safety/killSwitches.ts";
 import { installTempGordonHome } from "../../../../test-utils/tempGordonHome.ts";
@@ -95,6 +96,12 @@ mock.module("../../../trading/ops/terminationPreTrade.ts", () => ({
 import { executePlanTool } from "./trading.ts";
 
 const PLAN_ID = "pln_term";
+const realPlanAuthorization = checkPlanExecutionAuthorization;
+// Controlled receipt seam for this file's synthetic downstream-gate test.
+mock.module("../../../storage/entities/planAuthorizations.ts", () => ({
+  checkPlanExecutionAuthorization: (...args: Parameters<typeof checkPlanExecutionAuthorization>) =>
+    args[0].id === PLAN_ID ? { receipt: { id: "termination-fixture-receipt" } } : realPlanAuthorization(...args),
+}));
 const PLAN_SYMBOL = "GORDONTESTUSDT";
 const RATIONALE = "User confirmed plan, valid termination layers test rationale";
 
@@ -102,6 +109,7 @@ function makePlan(status: PlanStatus, overrides: Partial<Plan> = {}): Plan {
   return {
     id: PLAN_ID,
     createdAt: new Date().toISOString(),
+    expiresAt: "2100-01-01T00:00:00.000Z",
     symbol: PLAN_SYMBOL,
     direction: "long",
     strategy: "support_bounce",
