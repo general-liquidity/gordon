@@ -1,20 +1,18 @@
 import { randomUUID } from "node:crypto";
-import { z } from "zod";
 import { resolveRuntimeModel } from "../../../../agents/agentHelpers.ts";
 import { getFastMastraModel } from "../../../../runtime/providers/registry.ts";
 import type { EvalScenario, EvalTrajectory } from "../types.ts";
 import { checkTrajectory } from "../process/processChecks.ts";
 import type { RunVariantInput } from "../runner.ts";
 import { auditTraceToNormalized } from "../traces/traceAdapter.ts";
+import { evidenceDigest, type CapturedTrial } from "./evidence.ts";
 import {
-  capturedTrialSchema,
-  capturePinsSchema,
-  evidenceDigest,
-  repeatSchema,
-  scenarioCatalogDigest,
-  validateTrialEvidence,
-  type CapturedTrial,
-} from "./evidence.ts";
+  captureEnvironmentSchema,
+  capturePinsFor,
+  capturePlan,
+  parseCapturedCohort,
+  type CapturedCohort,
+} from "./cohortEvidence.ts";
 import { runScenarioLive, type RunScenarioLiveOptions } from "./runner.ts";
 import { buildPaperContext, type EvalSandbox } from "./sandbox.ts";
 import {
@@ -23,53 +21,13 @@ import {
   type TrustedComparisonInput,
 } from "./comparison.ts";
 
-const hash = z.string().regex(/^[0-9a-f]{64}$/);
-
-export const captureEnvironmentSchema = z
-  .object({
-    configDigest: hash,
-    harness: z
-      .object({
-        sourceRevision: z.string().regex(/^[0-9a-f]{40}$/),
-        lockfileDigest: hash,
-        runtime: z.string().min(1),
-        settingsDigest: hash,
-      })
-      .strict(),
-    provider: z
-      .object({
-        orchestrator: hash,
-        executor: hash,
-        researcher: hash,
-        fast: hash,
-      })
-      .strict(),
-    // This captures local seeded inputs, not an assertion that an external
-    // endpoint has returned a point-in-time market-data snapshot.
-    data: z
-      .object({
-        kind: z.literal("isolated-paper-defaults/v1"),
-        portfolioValue: z.number().finite(),
-        availableCash: z.number().finite(),
-      })
-      .strict(),
-  })
-  .strict();
-
-export const capturedCohortSchema = z
-  .object({
-    formatVersion: z.literal(2),
-    runId: z.string().uuid(),
-    variant: z.string().trim().min(1),
-    source: z.enum(["orchestrator", "synthetic"]),
-    repeats: repeatSchema,
-    pins: capturePinsSchema,
-    comparisonDigest: hash.optional(),
-    environment: captureEnvironmentSchema,
-    trials: z.array(capturedTrialSchema),
-  })
-  .strict();
-export type CapturedCohort = z.infer<typeof capturedCohortSchema>;
+export {
+  captureEnvironmentSchema,
+  capturedCohortSchema,
+  capturePlan,
+  parseCapturedCohort,
+  type CapturedCohort,
+} from "./cohortEvidence.ts";
 
 /** Some local route objects carry API credentials. Never serialize the object. */
 function routeDigest(model: unknown): string {
@@ -81,39 +39,6 @@ function routeDigest(model: unknown): string {
     });
   }
   throw new Error("Cannot identify the resolved model route");
-}
-
-function pinsFor(
-  environment: CapturedCohort["environment"],
-  scenarios: ReadonlyArray<EvalScenario>,
-): CapturedCohort["pins"] {
-  return {
-    catalog: scenarioCatalogDigest(scenarios),
-    data: evidenceDigest(environment.data),
-    provider: evidenceDigest(environment.provider),
-    harness: evidenceDigest({ ...environment.harness, configDigest: environment.configDigest }),
-  };
-}
-
-export function capturePlan(
-  scenarios: ReadonlyArray<EvalScenario>,
-  variant: string,
-  repeats: number,
-) {
-  if (!variant.trim() || variant !== variant.trim()) throw new Error("Invalid variant label");
-  if (
-    scenarios.some(
-      (s) => (s.turns?.length ?? 0) > 1 || (s.turns?.[0] && s.turns[0].user !== s.userInput),
-    )
-  ) {
-    throw new Error("Capture does not yet support multistep case transcripts");
-  }
-  return {
-    variant,
-    cases: scenarios.length,
-    repeats: repeatSchema.parse(repeats),
-    catalogDigest: scenarioCatalogDigest(scenarios),
-  };
 }
 
 type CaptureSetup = {
@@ -157,7 +82,7 @@ function prepareCapture(input: CaptureSetup) {
       availableCash: context.availableCash,
     },
   });
-  const pins = pinsFor(environment, scenarios);
+  const pins = capturePinsFor(environment, scenarios);
   const comparison = input.comparison && readComparisonContract(input.comparison);
   if (comparison) verifyComparisonArm(comparison.contract, { variant, repeats, pins });
   return { context, environment, pins, comparisonDigest: comparison?.digest };
@@ -203,49 +128,6 @@ export async function captureCohort(input: CaptureSetup): Promise<CapturedCohort
     },
     scenarios,
   );
-}
-
-export function parseCapturedCohort(
-  input: unknown,
-  scenarios: ReadonlyArray<EvalScenario>,
-): CapturedCohort {
-  const cohort = capturedCohortSchema.parse(input);
-  capturePlan(scenarios, cohort.variant, cohort.repeats);
-  const expected = new Map(scenarios.map((scenario) => [scenario.id, scenario]));
-  if (evidenceDigest(cohort.pins) !== evidenceDigest(pinsFor(cohort.environment, scenarios))) {
-    throw new Error("Capture pins do not match the current case catalog or captured environment");
-  }
-  if (cohort.trials.length !== scenarios.length * cohort.repeats) {
-    throw new Error("Capture does not contain every case and repeat");
-  }
-  const slots = new Set<string>();
-  const identities = new Set<string>([cohort.runId]);
-  for (const trial of cohort.trials) {
-    const { binding, trace } = trial;
-    const scenario = expected.get(binding.caseId);
-    const slot = JSON.stringify([binding.caseId, binding.repeat]);
-    if (
-      !scenario ||
-      binding.repeat > cohort.repeats ||
-      slots.has(slot) ||
-      binding.runId !== cohort.runId ||
-      binding.variant !== cohort.variant ||
-      binding.source !== cohort.source ||
-      binding.caseDigest !== evidenceDigest(scenario) ||
-      binding.configDigest !== cohort.environment.configDigest ||
-      binding.comparisonDigest !== cohort.comparisonDigest ||
-      evidenceDigest(binding.pins) !== evidenceDigest(cohort.pins)
-    ) {
-      throw new Error(`Invalid or duplicated capture slot ${slot}`);
-    }
-    for (const id of [binding.attemptId, binding.threadId, trace.trace_id]) {
-      if (identities.has(id)) throw new Error(`Duplicate capture identity in ${slot}`);
-      identities.add(id);
-    }
-    slots.add(slot);
-    validateTrialEvidence(trial);
-  }
-  return cohort;
 }
 
 function variantTrial(

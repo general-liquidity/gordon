@@ -99,6 +99,15 @@ export function parseFlags(): CLIFlags {
  * - gordon schedule add ...
  * - gordon init
  */
+export type OperatorGroup = "dataset" | "research" | "eval" | "profile";
+
+export function parseOperatorCommand(): { group: OperatorGroup; args: string[] } | null {
+  const [group, ...args] = process.argv.slice(2);
+  return group === "dataset" || group === "research" || group === "eval" || group === "profile"
+    ? { group, args }
+    : null;
+}
+
 export function parseCommand(): ParsedCLICommand | null {
   const args = process.argv.slice(2);
   if (args.length === 0) return null;
@@ -202,6 +211,10 @@ USAGE
   gordon configure [area]   Launch Gordon directly into a re-runnable setup flow
   gordon bootstrap [...]    Non-interactive setup for CI, cloud, and scripted machines
   gordon init [dir]         Scaffold a local agent project
+  gordon dataset --help    Import and inspect frozen local market data
+  gordon research --help   Freeze, verify, replay and report offline studies
+  gordon eval --help       Prepare comparison contracts and inspect capture evidence
+  gordon profile --help    Inspect Gordon's tool profiles
 
 FLAGS
   -h, --help       Show help and exit

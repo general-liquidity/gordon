@@ -37,6 +37,7 @@ import {
   registerObservability,
 } from "../agentHelpers.ts";
 import { getHarnessSuffixForModel, isHarnessProfilesEnabled } from "../profiles/harnessProfile.ts";
+import { getGordonToolProfile, type GordonToolProfile } from "../profiles/toolProfile.ts";
 import { getSubagentProfileRegistry } from "../profiles/subagentProfileRegistry.ts";
 import {
   buildTaskDispatchTool,
@@ -75,12 +76,7 @@ const logger = createModuleLogger("agents");
  * use this knob during demos / long sessions where the 200k context
  * ceiling matters more than full coverage of every integration.
  */
-export type GordonToolProfile = "all" | "hot" | "research";
-
-export function getGordonToolProfile(): GordonToolProfile {
-  const tier = process.env.GORDON_TOOL_TIER;
-  return tier === "hot" || tier === "research" ? tier : "all";
-}
+export { getGordonToolProfile, type GordonToolProfile } from "../profiles/toolProfile.ts";
 
 const RESEARCH_TOOLS = {
   get_market_data: instrumentedAgentTools.get_market_data,

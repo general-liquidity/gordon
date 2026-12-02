@@ -297,6 +297,33 @@ export function readFrozenStudyEvents(studyId: string): Array<{ action: string; 
   `).all(studyId);
 }
 
+/** Describes the commitment without opening either snapshot or granting authority. */
+export function inspectFrozenStudy(studyId: string) {
+  const record = read(studyId);
+  if (!record) return null;
+  return {
+    studyId,
+    state: record.row.state,
+    manifestDigest: record.row.digest,
+    build: record.study.build,
+    policy: record.study.policy,
+    strategy: {
+      id: record.study.strategy.id,
+      kind: record.study.strategy.kind,
+      digest: digestBacktestEvidence(record.study.strategy),
+    },
+    symbol: record.study.symbol,
+    timeframe: record.study.timeframe,
+    feed: record.study.feed,
+    research: record.study.research,
+    holdout: record.study.holdout,
+    costs: record.study.costs,
+    operator: record.row.operator,
+    capitalAuthorized: false as const,
+    events: readFrozenStudyEvents(studyId),
+  };
+}
+
 /** Recheck the immutable phase packet and its journal link without running the strategy again. */
 export function readVerifiedFrozenResult(
   studyId: string, stage: "research" | "holdout", journalPath?: string,

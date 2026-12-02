@@ -10,6 +10,7 @@ profileCheckpoint("guards");
 
 import {
   parseCommand,
+  parseOperatorCommand,
   parseFlags,
   shouldUseColor,
   printHelp,
@@ -24,6 +25,12 @@ import {
 // ============================================================================
 // CLI Flag Handling — runs before TUI loads
 // ============================================================================
+
+const operator = parseOperatorCommand();
+if (operator) {
+  const { runOperatorCommand } = await import("./app/commands/operator.ts");
+  process.exit(await runOperatorCommand(operator.group, operator.args));
+}
 
 const flags = parseFlags();
 const command = parseCommand();

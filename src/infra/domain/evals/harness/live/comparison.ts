@@ -24,6 +24,40 @@ export interface TrustedComparisonInput {
   expectedDigest: string;
 }
 
+type ComparisonArmPins = { variant: string; repeats: number; pins: CapturePins };
+
+export class ComparisonValidationError extends Error {
+  constructor(
+    readonly code:
+      | "comparison_bytes_mismatch"
+      | "comparison_arm_mismatch"
+      | "comparison_shared_mismatch",
+    message: string,
+  ) {
+    super(message);
+    this.name = "ComparisonValidationError";
+  }
+}
+
+/** Callers must verify each preflight against its environment and current catalog first. */
+export function createComparisonContract(base: ComparisonArmPins, candidate: ComparisonArmPins) {
+  const sharedKeys = ["catalog", "data", "provider"] as const;
+  const differences: string[] = sharedKeys.filter((key) => base.pins[key] !== candidate.pins[key]);
+  if (base.repeats !== candidate.repeats) differences.push("repeats");
+  if (differences.length || base.variant === candidate.variant) {
+    return { ok: false, differences, duplicateVariant: base.variant === candidate.variant } as const;
+  }
+  const { catalog, data, provider, harness } = base.pins;
+  const contract = contractSchema.parse({
+    formatVersion: 1,
+    shared: { catalog, data, provider, repeats: base.repeats },
+    baseline: { variant: base.variant, harness },
+    candidate: { variant: candidate.variant, harness: candidate.pins.harness },
+  });
+  const bytes = Buffer.from(`${JSON.stringify(contract, null, 2)}\n`, "utf8");
+  return { ok: true, contract, bytes, digest: createHash("sha256").update(bytes).digest("hex") } as const;
+}
+
 export function comparisonFromFile(
   path?: string,
   expectedDigest?: string,
@@ -42,7 +76,10 @@ export function comparisonFromFile(
 export function readComparisonContract(input: TrustedComparisonInput) {
   const digest = createHash("sha256").update(input.bytes).digest("hex");
   if (digest !== input.expectedDigest) {
-    throw new Error("Comparison contract bytes do not match the operator-pinned SHA-256");
+    throw new ComparisonValidationError(
+      "comparison_bytes_mismatch",
+      "Comparison contract bytes do not match the operator-pinned SHA-256",
+    );
   }
   const contract = contractSchema.parse(
     JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(input.bytes)),
@@ -59,7 +96,8 @@ export function verifyComparisonArm(
     ? contract[role]
     : [contract.baseline, contract.candidate].find(({ variant }) => variant === observed.variant);
   if (!arm || observed.variant !== arm.variant || observed.pins.harness !== arm.harness) {
-    throw new Error(
+    throw new ComparisonValidationError(
+      "comparison_arm_mismatch",
       `Observed harness or variant does not match the comparison contract for ${role ?? observed.variant}`,
     );
   }
@@ -70,7 +108,8 @@ export function verifyComparisonArm(
     provider !== observed.pins.provider ||
     repeats !== observed.repeats
   ) {
-    throw new Error(
+    throw new ComparisonValidationError(
+      "comparison_shared_mismatch",
       "Observed catalog, data, provider or repeats differ from the comparison contract",
     );
   }

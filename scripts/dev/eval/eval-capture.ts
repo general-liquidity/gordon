@@ -43,7 +43,8 @@ function runtimeSettingsDigest(): string {
           /^GORDON_(MODEL|PROVIDER|FAST_MODEL|FAST_PROVIDER|THINKING_DEPTH|NATIVE_SUPERVISOR|.*_ENABLED)$/.test(
             key,
           ) ||
-          /^GORDON_MODEL_(ORCHESTRATOR|EXECUTOR|RESEARCHER)$/.test(key),
+          /^GORDON_MODEL_(ORCHESTRATOR|EXECUTOR|RESEARCHER)$/.test(key) ||
+          /^GORDON_(TOOL_TIER|HARNESS_PROFILES|HARNESS_(ANTHROPIC|OPENAI|GOOGLE|XAI)_SUFFIX)$/.test(key),
       ),
     ),
   );

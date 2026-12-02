@@ -10,7 +10,9 @@ Gordon is a local-first trading agent for crypto, equities, options, and futures
 | Understand why Gordon is built around plans, approvals, and deterministic gates | [Why Gordon](./why-gordon.md) |
 | See the complete analysis, execution, memory, evaluation, and autonomy inventory | [Capabilities](./capabilities.md) |
 | Understand the three-agent split and runtime boundaries | [Architecture](./architecture.md) |
-| Replay a historical result or run the offline qualification fixture | [Frozen research](./frozen-research.md) |
+| Import local data, inspect evidence, or replay an offline study | [Frozen research](./frozen-research.md) |
+| Prepare an eval comparison contract or inspect a capture or tool profile | [Eval operator commands](./eval-operator.md) |
+| Upgrade existing installations and review embedded dependencies | [Dependency and packaging migration](./dependency-migration.md) |
 | Connect an exchange, broker, model, data source, or editor | [Integrations](./integrations.md) |
 | Run Gordon headlessly, as a daemon, over ACP or MCP, or on a schedule | [Operations](./operations.md) |
 | Configure permissions, risk controls, kill switches, and process hardening | [Security and safety](./security/README.md) |

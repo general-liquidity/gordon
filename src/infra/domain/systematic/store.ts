@@ -314,6 +314,28 @@ export function getDatasetSnapshot(
   };
 }
 
+/** Read the commitment metadata without opening the candle payload. */
+export function getDatasetSnapshotReceipt(snapshotId: string): DatasetSnapshotRecord | null {
+  initSystematicTables();
+  const row = getDatabase().prepare<Record<string, unknown>, [string]>(`
+    SELECT snapshot_id, dataset_id, start_time, end_time, candle_count, metadata_json, created_at
+    FROM systematic_dataset_snapshots WHERE snapshot_id = ?
+  `).get(snapshotId);
+  return row ? datasetSnapshotReceipt(row) : null;
+}
+
+function datasetSnapshotReceipt(row: Record<string, unknown>): DatasetSnapshotRecord {
+  return {
+    snapshotId: String(row.snapshot_id),
+    datasetId: String(row.dataset_id),
+    startTime: Number(row.start_time),
+    endTime: Number(row.end_time),
+    candleCount: Number(row.candle_count),
+    metadata: JSON.parse(String(row.metadata_json)),
+    createdAt: String(row.created_at),
+  };
+}
+
 export function saveValidationRun(
   record: SystematicValidationSummary & {
     datasetId?: string;
@@ -356,27 +378,21 @@ export function listDatasetSnapshots(datasetId?: string): DatasetSnapshotRecord[
   const rows = datasetId
     ? getDatabase()
         .prepare<Record<string, unknown>, [string]>(`
-        SELECT * FROM systematic_dataset_snapshots
+        SELECT snapshot_id, dataset_id, start_time, end_time, candle_count, metadata_json, created_at
+        FROM systematic_dataset_snapshots
         WHERE dataset_id = ?
         ORDER BY created_at DESC
       `)
         .all(datasetId)
     : getDatabase()
         .prepare<Record<string, unknown>, []>(`
-        SELECT * FROM systematic_dataset_snapshots
+        SELECT snapshot_id, dataset_id, start_time, end_time, candle_count, metadata_json, created_at
+        FROM systematic_dataset_snapshots
         ORDER BY created_at DESC
       `)
         .all();
 
-  return rows.map((row) => ({
-    snapshotId: String(row.snapshot_id),
-    datasetId: String(row.dataset_id),
-    startTime: Number(row.start_time),
-    endTime: Number(row.end_time),
-    candleCount: Number(row.candle_count),
-    metadata: JSON.parse(String(row.metadata_json)),
-    createdAt: String(row.created_at),
-  }));
+  return rows.map(datasetSnapshotReceipt);
 }
 
 export function saveResearchExperiment(record: ResearchExperimentRecord): void {
