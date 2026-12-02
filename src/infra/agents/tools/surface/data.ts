@@ -480,7 +480,7 @@ export const getNewsTool = createTool({
       .string()
       .optional()
       .describe(
-        "ISO timestamp. When set, drops headlines published AFTER this time. Use for 'what news was visible at time Y?' replay questions. Headlines without a parseable publishedAt are preserved (lenient).",
+        "ISO timestamp. Drops current-feed results with missing publication times or times after the cutoff. This is not a historical archive or proof that a headline was available then.",
       ),
   }),
   outputSchema: z.object({
@@ -488,6 +488,9 @@ export const getNewsTool = createTool({
     items: z.array(z.unknown()),
     fetchedAt: z.string(),
     asOfApplied: z.boolean(),
+    coverage: z.enum(["served", "partial", "unavailable"]),
+    observationBasis: z.enum(["current_feed", "current_feed_publication_cutoff"]),
+    unavailableSources: z.array(z.string()),
   }),
   execute: async (
     args: {
@@ -503,79 +506,73 @@ export const getNewsTool = createTool({
     const fetchedAt = new Date().toISOString();
     const source = args.source ?? "all";
     const hoursBack = args.sinceMinutes ? Math.ceil(args.sinceMinutes / 60) : undefined;
+    const timestamp = (r: Record<string, unknown>) =>
+      (r.publishedAt as string | undefined) ??
+      (r.published_at as string | undefined) ??
+      (r.datetime as string | number | undefined) ??
+      (r.timestamp as string | number | undefined);
 
     // Headlines come back with publishedAt (crypto) or sometimes a different
     // field shape (stocks). Strict mode: a headline the code cannot date
     // is dropped rather than leaked past the point-in-time cutoff.
     const applyAsOf = (items: unknown[]): unknown[] => {
       if (!args.asOf) return items;
-      return filterByAsOf(
-        items as Array<Record<string, unknown>>,
-        args.asOf,
-        (r) =>
-          (r.publishedAt as string | undefined) ??
-          (r.published_at as string | undefined) ??
-          (r.datetime as string | undefined) ??
-          (r.timestamp as string | number | undefined),
-        "strict",
-      );
+      return filterByAsOf(items as Array<Record<string, unknown>>, args.asOf, timestamp, "strict");
     };
 
-    try {
-      if (source === "crypto" || source === "all") {
-        const result = (await (implCryptoNews.execute as any)(
+    const readSource = async (feed: string): Promise<unknown[]> => {
+      let result: { headlines?: unknown[]; error?: string };
+      if (feed === "crypto") {
+        result = await (implCryptoNews.execute as any)(
           { query: args.symbol, hoursBack, limit: args.limit },
           execContext,
-        )) as { headlines?: unknown[]; aggregate?: unknown; summary?: string };
-        if (source === "crypto") {
-          return {
-            source: "crypto",
-            items: applyAsOf(result.headlines ?? []),
-            fetchedAt,
-            asOfApplied: Boolean(args.asOf),
-          };
-        }
-      }
-      if (source === "stocks" || source === "edgar" || source === "all") {
-        const ticker = (args.symbol ?? "SPY").toUpperCase();
-        const stockSources = source === "edgar" ? (["edgar"] as const) : undefined;
-        const result = (await (implStockNews.execute as any)(
+        );
+      } else {
+        result = await (implStockNews.execute as any)(
           {
-            tickers: [ticker],
+            tickers: [(args.symbol ?? "SPY").toUpperCase()],
             hoursBack,
-            sources: stockSources,
+            sources:
+              feed === "edgar" ? ["edgar"] : feed === "earnings" ? ["edgar", "finnhub"] : undefined,
             limit: args.limit,
           },
           execContext,
-        )) as { headlines?: unknown[] };
-        return {
-          source,
-          items: applyAsOf(result.headlines ?? []),
-          fetchedAt,
-          asOfApplied: Boolean(args.asOf),
-        };
+        );
       }
-      // earnings source — no dedicated headline fetcher; route to stock news
-      // filtered by EDGAR + Finnhub which covers earnings releases.
-      const ticker = (args.symbol ?? "SPY").toUpperCase();
-      const earnResult = (await (implStockNews.execute as any)(
-        { tickers: [ticker], hoursBack, limit: args.limit },
-        execContext,
-      )) as { headlines?: unknown[] };
-      return {
-        source: "earnings",
-        items: applyAsOf(earnResult.headlines ?? []),
-        fetchedAt,
-        asOfApplied: Boolean(args.asOf),
-      };
-    } catch (_err) {
-      return {
-        source,
-        items: [],
-        fetchedAt,
-        asOfApplied: Boolean(args.asOf),
-      };
-    }
+      if (result.error || !Array.isArray(result.headlines))
+        throw new Error(`Unavailable feed: ${feed}`);
+      return result.headlines;
+    };
+    const feeds = source === "all" ? ["crypto", "stocks"] : [source];
+    const results = await Promise.allSettled(feeds.map(readSource));
+    const unavailableSources = feeds.filter((_, index) => results[index]?.status === "rejected");
+    const items = applyAsOf(
+      results.flatMap((result) => (result.status === "fulfilled" ? result.value : [])),
+    );
+    const epoch = (item: unknown) => {
+      const value =
+        typeof item === "object" && item !== null
+          ? timestamp(item as Record<string, unknown>)
+          : undefined;
+      if (typeof value === "number") return value < 1e12 ? value * 1000 : value;
+      return (value ? Date.parse(value) : NaN) || 0;
+    };
+    items.sort((a, b) => epoch(b) - epoch(a));
+    return {
+      source,
+      items: items.slice(0, args.limit ?? 25),
+      fetchedAt,
+      asOfApplied: Boolean(args.asOf),
+      coverage: !unavailableSources.length
+        ? ("served" as const)
+        : unavailableSources.length === feeds.length
+          ? ("unavailable" as const)
+          : ("partial" as const),
+      observationBasis: args.asOf
+        ? ("current_feed_publication_cutoff" as const)
+        : ("current_feed" as const),
+      unavailableSources,
+    };
   },
 });
 
