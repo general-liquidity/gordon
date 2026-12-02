@@ -78,8 +78,8 @@ function getJournalPath(): string {
   return join(GORDON_DIR, "backtest-experiments.jsonl");
 }
 
-function ensureJournalDir(): void {
-  const dir = dirname(getJournalPath());
+function ensureJournalDir(path: string): void {
+  const dir = dirname(path);
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
   }
@@ -90,13 +90,11 @@ function ensureJournalDir(): void {
 // ============================================================================
 
 /**
- * Append an experiment to the journal. Atomic at the line level — each write
- * appends a single JSON line terminated by \n. Safe for concurrent Gordon
- * processes on the same machine (filesystem append is atomic on POSIX and
- * on Windows for <PIPE_BUF-sized writes).
+ * Append one experiment. A write failure never yields a receipt.
  */
 export function recordExperiment(
   input: Omit<BacktestExperiment, "id" | "timestamp"> & { id?: string; timestamp?: string },
+  path = getJournalPath(),
 ): BacktestExperiment {
   const experiment: BacktestExperiment = {
     id: input.id ?? generateId(),
@@ -105,13 +103,14 @@ export function recordExperiment(
   };
 
   try {
-    ensureJournalDir();
-    appendFileSync(getJournalPath(), `${JSON.stringify(experiment)}\n`, "utf8");
+    ensureJournalDir(path);
+    appendFileSync(path, `${JSON.stringify(experiment)}\n`, { encoding: "utf8", flush: true });
   } catch (err) {
     logger.warn("Failed to write backtest experiment journal entry", {
       err: String(err),
       id: experiment.id,
     });
+    throw new Error("Backtest experiment was not recorded", { cause: err });
   }
 
   return experiment;
