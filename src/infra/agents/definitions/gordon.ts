@@ -4,6 +4,7 @@
  */
 
 import { Agent } from "@mastra/core/agent";
+import type { AgentConfig } from "@mastra/core/agent";
 import { TokenLimiterProcessor } from "@mastra/core/processors";
 import { composeAgentInstructionsWithSlots } from "../context/promptSections.ts";
 import { createModuleLogger } from "../../logger/logger.ts";
@@ -46,6 +47,7 @@ import { getExecutor } from "./executor.ts";
 import { getResearcher } from "./researcher.ts";
 import { instrumentedAgentTools } from "../tooling/instrumentedTools.ts";
 import { applyNativeApprovalMarkers } from "../harness/nativeToolApproval.ts";
+import { GordonHistoryCompactor } from "../processors/history-compaction.ts";
 import {
   nativeInputProcessorsForAgent,
   nativeOutputProcessorsForAgent,
@@ -66,14 +68,29 @@ const logger = createModuleLogger("agents");
  *   - "hot"            — strip the cold tier; users access these flows via
  *                        the Researcher sub-agent transfer or by switching
  *                        to GORDON_TOOL_TIER=all explicitly.
+ *   - "research"       — no execution, delegation, or MCP tools. Only the
+ *                        canonical research tools and local evidence reader.
  *
  * Even at default we drop the heaviest groups when the env flag is set —
  * use this knob during demos / long sessions where the 200k context
  * ceiling matters more than full coverage of every integration.
  */
-function isHotTierOnly(): boolean {
-  return process.env.GORDON_TOOL_TIER === "hot";
+export type GordonToolProfile = "all" | "hot" | "research";
+
+export function getGordonToolProfile(): GordonToolProfile {
+  const tier = process.env.GORDON_TOOL_TIER;
+  return tier === "hot" || tier === "research" ? tier : "all";
 }
+
+const RESEARCH_TOOLS = {
+  get_market_data: instrumentedAgentTools.get_market_data,
+  get_news: instrumentedAgentTools.get_news,
+  get_fundamentals: instrumentedAgentTools.get_fundamentals,
+  compute_indicator: instrumentedAgentTools.compute_indicator,
+  compute_regime: instrumentedAgentTools.compute_regime,
+  backtest: instrumentedAgentTools.backtest,
+  ...instrumentedOffloadedResultTools,
+};
 
 const GORDON_INSTRUCTIONS = `You are Gordon, an AI trading assistant for crypto and stocks, built by General Liquidity, Inc.
 
@@ -330,7 +347,11 @@ function buildTaskDispatchToolIfEnabled(): Record<string, unknown> {
   };
 }
 
-export function getGordon(): Agent {
+export function getGordon(
+  options: { profile?: GordonToolProfile; model?: AgentConfig["model"] } = {},
+): Agent {
+  const profile = options.profile ?? getGordonToolProfile();
+  const researchOnly = profile === "research";
   // FW6: resolve initial model with orchestrator role for logging label;
   // the live resolver passed to Agent uses createModelResolver("orchestrator")
   // so per-turn resolution honors GORDON_MODEL_ORCHESTRATOR.
@@ -341,52 +362,54 @@ export function getGordon(): Agent {
   // Gordon's tool surface — extracted so native tool-approval markers
   // (GORDON_NATIVE_TOOL_APPROVAL) can be applied before construction. The
   // marker call is a no-op when the flag is unset (identical construction).
-  const tools = {
-    // System info + agent self-feedback (no generalized-surface equivalent)
-    ...(isHotTierOnly() ? {} : instrumentedOffloadedResultTools),
-    ...instrumentedSystemTools,
-    ...instrumentedAgentFeedbackTools,
+  const tools = researchOnly
+    ? RESEARCH_TOOLS
+    : {
+        // System info + agent self-feedback (no generalized-surface equivalent)
+        ...instrumentedOffloadedResultTools,
+        ...instrumentedSystemTools,
+        ...instrumentedAgentFeedbackTools,
 
-    // Vision tools — not in the generalized surface.
-    ...instrumentedMultiModalChartTools,
+        // Vision tools — not in the generalized surface.
+        ...instrumentedMultiModalChartTools,
 
-    // Anti-hallucination quote verification — meta utility, no surface tool.
-    ...instrumentedQuoteVerifyTools,
+        // Anti-hallucination quote verification — meta utility, no surface tool.
+        ...instrumentedQuoteVerifyTools,
 
-    // Producer health — observability, no surface tool.
-    ...instrumentedProducerHealthTools,
+        // Producer health — observability, no surface tool.
+        ...instrumentedProducerHealthTools,
 
-    // Social sentiment — INTEGRATION tier. Always on.
-    ...instrumentedXSocialTools,
+        // Social sentiment — INTEGRATION tier. Always on.
+        ...instrumentedXSocialTools,
 
-    // Finnhub — INTEGRATION tier.
-    ...instrumentedFinnhubTools,
-    ...(isHotTierOnly() ? {} : instrumentedFinnhubFundamentalsTools),
-    ...(isHotTierOnly() ? {} : instrumentedSecFilingTools),
-    ...instrumentedFinnhubMarketsTools,
+        // Finnhub — INTEGRATION tier.
+        ...instrumentedFinnhubTools,
+        ...(profile === "hot" ? {} : instrumentedFinnhubFundamentalsTools),
+        ...(profile === "hot" ? {} : instrumentedSecFilingTools),
+        ...instrumentedFinnhubMarketsTools,
 
-    // MCP plugin tools — external, never gated.
-    ...getScopedMCPTools({
-      categories: [
-        "data-provider",
-        "analytics",
-        "research",
-        "portfolio",
-        "utility",
-        "infrastructure",
-      ],
-    }),
+        // MCP plugin tools — external, never gated.
+        ...getScopedMCPTools({
+          categories: [
+            "data-provider",
+            "analytics",
+            "research",
+            "portfolio",
+            "utility",
+            "infrastructure",
+          ],
+        }),
 
-    // FW7 — operator-authored subagent delegation. Surface-level
-    // delegate_subagent calls dispatchSubagentTask directly with an
-    // empty parent-tool registry; the full-registry `delegate_to_subagent`
-    // tool kept here has full passthrough to Gordon's live registry.
-    ...buildTaskDispatchToolIfEnabled(),
+        // FW7 — operator-authored subagent delegation. Surface-level
+        // delegate_subagent calls dispatchSubagentTask directly with an
+        // empty parent-tool registry; the full-registry `delegate_to_subagent`
+        // tool kept here has full passthrough to Gordon's live registry.
+        ...buildTaskDispatchToolIfEnabled(),
 
-    // Canonical 22-tool agent surface — spread last so its tool IDs
-    // win on any collision with integration spreads above.
-    ...instrumentedAgentTools,
-  };
+        // Canonical 22-tool agent surface — spread last so its tool IDs
+        // win on any collision with integration spreads above.
+        ...instrumentedAgentTools,
+      };
 
   // Native tool-approval (GORDON_NATIVE_TOOL_APPROVAL): mark execute_plan +
   // cancel_* with a `requireApproval` predicate that DEFERS to the existing
@@ -399,15 +422,17 @@ export function getGordon(): Agent {
     name: "Gordon",
     description: GORDON_PRODUCT_TRUTH.headline,
     instructions: composeAgentInstructionsWithSlots("gordon", {
-      user: GORDON_INSTRUCTIONS,
+      user: researchOnly
+        ? "You are Gordon in research mode. Use only the available market data, analysis, backtest and evidence tools. Cite material observations and say when data is missing or historical. You cannot execute, approve, delegate, or place trades in this mode."
+        : GORDON_INSTRUCTIONS,
       suffix: isHarnessProfilesEnabled() ? getHarnessSuffixForModel(initialModel) : undefined,
     }),
-    model: createModelResolver("orchestrator"),
+    model: options.model ?? createModelResolver("orchestrator"),
 
     // Native goal loop (GORDON_DURABLE_AGENTS): supplies the judge model + run
     // budget for the durable-agent objective loop. Empty object (no `goal` key)
     // when the flag is unset — identical construction.
-    ...gordonGoalConfig(),
+    ...(!researchOnly && gordonGoalConfig()),
 
     // Cap maxOutputTokens for ALL internal calls. Without this, Mastra
     // defaults to the model's catalog max (e.g. 100000 for Haiku 4.5) and
@@ -424,10 +449,12 @@ export function getGordon(): Agent {
     defaultNetworkOptions: { modelSettings: { maxOutputTokens: 16384 } },
 
     // 4-agent architecture: Gordon routes to Executor for trades, Researcher for parallel work
-    agents: {
-      executor: getExecutor(),
-      researcher: getResearcher(),
-    },
+    agents: researchOnly
+      ? {}
+      : {
+          executor: getExecutor(),
+          researcher: getResearcher(),
+        },
 
     // Gordon's tool surface =
     //   agentTools (canonical 22-tool generalized-trading surface)
@@ -450,6 +477,7 @@ export function getGordon(): Agent {
       gordonToolCallReconciler,
       gordonInputGuard,
       new TokenLimiterProcessor({ limit: 64000 }),
+      new GordonHistoryCompactor(),
       ...nativeInputProcessorsForAgent(),
     ],
     outputProcessors: [gordonOutputSanitizer, ...nativeOutputProcessorsForAgent()],

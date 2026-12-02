@@ -46,6 +46,14 @@ export interface StreamEvent {
 
 export interface ProcessMessageStreamOptions {
   signal?: AbortSignal;
+  /** The previous turn in the same scope did not reach a terminal outcome. */
+  interrupted?: boolean;
+  interruptedEvidence?: ReadonlyArray<{
+    tool: string;
+    callId: string;
+    state: "started" | "measured" | "failed" | "unmeasured";
+    snapshotId?: string;
+  }>;
   /** Per-request tools, used by ACP for editor-forwarded MCP servers. */
   toolsets?: ToolsetsInput;
 }

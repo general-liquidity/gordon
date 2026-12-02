@@ -22,7 +22,7 @@ import { ToolRegistry } from "../tools/ToolRegistry.ts";
 import { ScratchpadStore } from "../workers/ScratchpadStore.ts";
 import { WorkerRegistry } from "../workers/WorkerRegistry.ts";
 import { SessionController } from "./SessionController.ts";
-import { SessionRuntime } from "./SessionRuntime.ts";
+import { SessionRuntime, type SessionRuntimeDeps } from "./SessionRuntime.ts";
 import { loadOperatorSettings } from "../permissions/settingsLoader.ts";
 import { createModuleLogger } from "../../infra/logger/logger.ts";
 
@@ -91,6 +91,7 @@ export interface SessionRuntimeFactoryDeps {
   sessionController?: SessionController;
   persistence?: RuntimePersistence;
   pluginManager?: RuntimePluginManager;
+  streamTurn?: SessionRuntimeDeps["streamTurn"];
 }
 
 export class SessionRuntimeFactory {
@@ -100,6 +101,7 @@ export class SessionRuntimeFactory {
   private readonly sessionController: SessionController;
   private readonly persistence: RuntimePersistence;
   private readonly pluginManager: RuntimePluginManager;
+  private readonly streamTurn: SessionRuntimeFactoryDeps["streamTurn"];
   private readonly runtimes = new Map<string, SessionRuntime>();
   private readonly persistTimers = new Map<string, ReturnType<typeof setTimeout> | null>();
   private disposed = false;
@@ -111,6 +113,7 @@ export class SessionRuntimeFactory {
     this.sessionController = deps.sessionController ?? new SessionController();
     this.persistence = deps.persistence ?? new RuntimePersistence();
     this.pluginManager = deps.pluginManager ?? new RuntimePluginManager();
+    this.streamTurn = deps.streamTurn;
   }
 
   get(runtimeId: string, options: { sessionId?: string } = {}): SessionRuntime {
@@ -155,6 +158,7 @@ export class SessionRuntimeFactory {
       permissionEngine,
       pluginManager: this.pluginManager,
       bridge,
+      streamTurn: this.streamTurn,
     });
 
     const persisted = this.persistence.load(runtimeId);

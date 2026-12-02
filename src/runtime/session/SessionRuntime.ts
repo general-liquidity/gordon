@@ -25,7 +25,7 @@ import type { RuntimeHistoryManager } from "../history/RuntimeHistoryManager.ts"
 import type { RuntimePersistence } from "../persistence/RuntimePersistence.ts";
 import type { PermissionEngine } from "../permissions/PermissionEngine.ts";
 import type { RuntimePluginManager } from "../plugins/RuntimePluginManager.ts";
-import { QueryRuntime } from "../query/QueryRuntime.ts";
+import { QueryRuntime, type QueryRuntimeDeps } from "../query/QueryRuntime.ts";
 import type { RuntimeStore } from "../state/RuntimeStore.ts";
 import type { CompactionManager } from "../transcript/CompactionManager.ts";
 import type { ReplayManager, ReplayFrame } from "../transcript/ReplayManager.ts";
@@ -58,6 +58,7 @@ export interface SessionRuntimeDeps {
   permissionEngine: PermissionEngine;
   pluginManager: RuntimePluginManager;
   bridge: RuntimeBridge;
+  streamTurn?: QueryRuntimeDeps["streamTurn"];
 }
 
 export class SessionRuntime {
@@ -108,6 +109,8 @@ export class SessionRuntime {
       scratchpadStore: deps.scratchpadStore,
       workerRegistry: deps.workerRegistry,
       permissionEngine: deps.permissionEngine,
+      checkpoint: () => this.persistNow(),
+      streamTurn: deps.streamTurn,
     });
   }
 
@@ -376,6 +379,15 @@ export class SessionRuntime {
       const pendingIds = new Set(approvals.pending.map((entry) => entry.id));
       this.runtimeStore.replace({
         ...options.runtimeState,
+        ...(options.runtimeState.stream.status === "running" && {
+          stream: {
+            ...options.runtimeState.stream,
+            status: "failed" as const,
+            lastEventType: "interrupted",
+            lastError: "Runtime exited before a terminal result",
+            completedAt: decidedAt,
+          },
+        }),
         approvals: {
           pending: [],
           rules: [],

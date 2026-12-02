@@ -15,6 +15,7 @@ import type { RequestContext } from "@mastra/core/request-context";
 import type { z } from "zod";
 
 import { gordonAgent } from "./agents.ts";
+import { getGordonToolProfile } from "./definitions/gordon.ts";
 import { buildPromptEnvelope, type GroundedPromptMessage } from "./context/contextBudget.ts";
 import {
   formatIntegrationGlossary,
@@ -75,7 +76,6 @@ import {
   resolveNormalizedUsage,
 } from "./orchestrator/UsageTracker.ts";
 import { bridgeStreamEvent } from "./streaming/streamBridge.ts";
-import { getCompactionTrigger } from "../context/compaction/compactionTrigger.ts";
 import { toMessageStreamChunk, type MessageStreamChunk } from "./orchestrator/StreamCoordinator.ts";
 import {
   advanceReActStage,
@@ -297,6 +297,8 @@ async function buildGroundedPrompt(
   userMessage: string,
   context: GordonContext,
   requestContext: RequestContext,
+  interrupted = false,
+  interruptedEvidence?: ProcessMessageStreamOptions["interruptedEvidence"],
 ): Promise<{
   prompt: string;
   messages: GroundedPromptMessage[];
@@ -308,6 +310,7 @@ async function buildGroundedPrompt(
 
   const discoveryIntent = getMCPDiscoveryIntent(sanitizedUserMessage);
   if (
+    getGordonToolProfile() !== "research" &&
     discoveryIntent.shouldDiscover &&
     !areMCPSchemasDiscovered(discoveryIntent.matchedServerIds)
   ) {
@@ -358,6 +361,19 @@ async function buildGroundedPrompt(
     glossaryText,
     {
       additionalSections: [
+        interrupted
+          ? {
+              kind: "runtime_reminders" as const,
+              source: "runtime-checkpoint",
+              priority: 68,
+              content: [
+                "The previous turn on this thread was interrupted. Existing tool records are historical evidence, not consent or proof of a completed action. Reconcile what completed and follow the current request. Never retry a money-bearing operation based on history.",
+                interruptedEvidence?.length
+                  ? `Recorded tool evidence references: ${JSON.stringify(interruptedEvidence)}`
+                  : "No tool evidence was recorded for the interrupted turn.",
+              ].join("\n"),
+            }
+          : null,
         transcriptRepairBlock
           ? {
               kind: "transcript_repair" as const,
@@ -510,6 +526,7 @@ export async function* processMessageStream(
   const startTime = Date.now();
   logger.debug("Starting streaming message processing", { messageLength: userMessage.length });
   const { signal } = options;
+  const researchOnly = getGordonToolProfile() === "research";
   const workflowPhase = determineWorkflowPhase(context);
   const state: StreamProcessingState = {
     currentAgent: undefined,
@@ -522,7 +539,13 @@ export async function* processMessageStream(
 
   try {
     userMessage = await applyUserPromptSubmitHooks(userMessage, context, threadId);
-    const groundedPrompt = await buildGroundedPrompt(userMessage, context, requestContext);
+    const groundedPrompt = await buildGroundedPrompt(
+      userMessage,
+      context,
+      requestContext,
+      options.interrupted,
+      options.interruptedEvidence,
+    );
     // Mutable view used when the tool-free thinking gate prepends its trace.
     let groundedMessages = groundedPrompt.messages;
     let reactStage: ReActStage = "compaction_checked";
@@ -542,13 +565,15 @@ export async function* processMessageStream(
         _thinkingResolution.source === "env" ||
         _thinkingResolution.source === "override") &&
       _thinkingDepth !== "off";
-    const _depthForRun: typeof _thinkingDepth = _explicitThinking
-      ? _thinkingDepth
-      : _toolFreeGate.run
-        ? _thinkingDepth === "off"
-          ? "medium"
-          : _thinkingDepth
-        : "off";
+    const _depthForRun: typeof _thinkingDepth = researchOnly
+      ? "off"
+      : _explicitThinking
+        ? _thinkingDepth
+        : _toolFreeGate.run
+          ? _thinkingDepth === "off"
+            ? "medium"
+            : _thinkingDepth
+          : "off";
     if (_depthForRun !== "off") {
       _thinkingResult = await runThinkingPhase(userMessage, [], context, _depthForRun);
       if (
@@ -607,10 +632,12 @@ export async function* processMessageStream(
     // resolves via override -> config.thinkingDepth -> GORDON_THINKING_DEPTH ->
     // workflow phase. Returns {} when depth resolves to "off" (e.g. scan/ops or
     // GORDON_THINKING_DEPTH=off) so the call shape is identical when disabled.
-    const extendedThinkingOpts = providerOptionsForPhase(workflowPhase, {
-      maxTokens: MAX_OUTPUT_TOKENS_STREAM,
-      context,
-    });
+    const extendedThinkingOpts = researchOnly
+      ? {}
+      : providerOptionsForPhase(workflowPhase, {
+          maxTokens: MAX_OUTPUT_TOKENS_STREAM,
+          context,
+        });
     const streamObj = await awaitWithAbort(
       gordonAgent().stream(groundedMessages, {
         requestContext,
@@ -619,7 +646,7 @@ export async function* processMessageStream(
           : {}),
         maxSteps: 20,
         modelSettings: { maxOutputTokens: MAX_OUTPUT_TOKENS_STREAM },
-        ...(options.toolsets ? { toolsets: options.toolsets } : {}),
+        ...(options.toolsets && !researchOnly ? { toolsets: options.toolsets } : {}),
         ...(Object.keys(extendedThinkingOpts).length > 0
           ? { providerOptions: extendedThinkingOpts }
           : {}),
@@ -630,13 +657,14 @@ export async function* processMessageStream(
         // delegation config (messageFilter preserving the permission-scoped
         // split + loop-safety + feedback drain). Default (flag off) keeps the
         // existing minimal inline hooks — identical behavior.
-        delegation: isNativeSupervisorEnabled()
-          ? buildNativeSupervisorDelegation(
-              state,
-              defaultHandoffCoordinator,
-              context.threadId ?? "standalone",
-            )
-          : buildInlineSupervisorDelegation(state, context.threadId ?? "standalone"),
+        delegation:
+          !researchOnly && isNativeSupervisorEnabled()
+            ? buildNativeSupervisorDelegation(
+                state,
+                defaultHandoffCoordinator,
+                context.threadId ?? "standalone",
+              )
+            : buildInlineSupervisorDelegation(state, context.threadId ?? "standalone"),
         onError: ({ error }: { error: string | Error }) => {
           logger.error("Stream error", { error: error instanceof Error ? error.message : error });
         },
@@ -748,43 +776,6 @@ export async function* processMessageStream(
     await throwIfStreamAborted(signal);
     const usage = await resolveNormalizedUsage(streamObj.usage);
     recordPromptUsage(context, threadId, usage);
-
-    // Wire: compaction trigger — check token thresholds after each API response
-    try {
-      const inputToks =
-        ((usage as unknown as Record<string, unknown>).inputTokens as number) ??
-        usage.totalTokens ??
-        0;
-      const compactionDecision = getCompactionTrigger().check(inputToks);
-      if (
-        compactionDecision.action === "warn" ||
-        compactionDecision.action === "microcompact" ||
-        compactionDecision.action === "compact"
-      ) {
-        logger.info("Compaction trigger fired", {
-          action: compactionDecision.action,
-          stage: compactionDecision.stage,
-          tokens: inputToks,
-        });
-      }
-      if (compactionDecision.action === "microcompact" || compactionDecision.action === "compact") {
-        const { applyCompactionIfNeeded } = await import("../domain/memory/compactionHandler.ts");
-        const compacted = await applyCompactionIfNeeded({
-          action: compactionDecision.action,
-          messages: groundedMessages.map((m) => ({
-            role: m.role,
-            content: typeof m.content === "string" ? m.content : JSON.stringify(m.content),
-          })),
-          llm: context.llm,
-        });
-        if (compacted.applied) {
-          groundedMessages = compacted.messages as typeof groundedMessages;
-          logger.info("Compaction applied post-turn", { detail: compacted.detail });
-        }
-      }
-    } catch {
-      /* non-critical */
-    }
 
     // Wire: per-model cost tracking
     try {

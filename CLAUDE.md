@@ -111,7 +111,7 @@ The harness scores recorded trajectories. The opt-in provider runner uses the or
 Every new `instrumentedXTools` registration added to `gordon.ts`, `executor.ts`, or `researcher.ts` MUST declare its tier. Three options:
 
 - **Hot** (default — always loaded): plain `...instrumentedXTools` spread. Use ONLY for tools needed in routine scan / DD / risk-check / portfolio-monitor flows. Hot tier pays schema-token cost on every turn.
-- **Cold** (loaded when `isHotTierOnly()` returns false): wrap with `...(isHotTierOnly() ? {} : instrumentedXTools)`. Use for niche / specialist tools (backtesting, deep research, alt-data, regulatory-jurisdiction-specific writes). Excluded when operator sets `GORDON_TOOL_TIER=hot`.
+- **Cold** tools cover niche and specialist integrations. They are excluded when the operator sets `GORDON_TOOL_TIER=hot`. The `research` profile uses a separate explicit allowlist. Keep the offloaded evidence reader in every profile.
 - **Skill** (loaded on demand via `list_skills` / `load_skill`): do NOT register in agent tools. Move workflow guidance to a SKILL.md under `src/infra/skills/builtin/`.
 
 **The rule of thumb:** if a tool is invoked < 10% of the time in normal operation, it does not belong in hot tier. The audit at `scripts/dev/checks/check_tool_tiers.ts` (run via `bun run scripts/dev/checks/check_tool_tiers.ts`) flags new spreads in the three agent files that aren't tier-gated. PRs that add hot-tier tools without justification should be rejected.

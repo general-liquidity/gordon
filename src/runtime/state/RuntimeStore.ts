@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { randomUUID } from "node:crypto";
 import type {
   RuntimeApprovalState,
   RuntimeBridgeState,
@@ -73,6 +74,9 @@ export class RuntimeStore {
       lastUserMessage: input.userMessage,
       stream: {
         status: "running",
+        turnId: randomUUID(),
+        threadId: input.session.threadId,
+        resourceId: input.session.resourceId,
         startedAt: new Date().toISOString(),
       },
       lastError: undefined,
@@ -171,14 +175,14 @@ export class RuntimeStore {
     });
   }
 
-  failStream(error: string): RuntimeSessionState {
+  failStream(error: string, lastEventType = "error"): RuntimeSessionState {
     return this.patch({
       lastError: error,
       stream: {
         ...this.state.stream,
         status: "failed",
         completedAt: new Date().toISOString(),
-        lastEventType: "error",
+        lastEventType,
         lastError: error,
       },
     });

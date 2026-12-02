@@ -8,6 +8,7 @@ import {
   type StreamEvent,
 } from "../../infra/agents/orchestrator.ts";
 import type { GordonContext } from "../../infra/agents/types.ts";
+import type { ProcessMessageStreamOptions } from "../../infra/agents/orchestrator/types.ts";
 import type {
   RuntimeQueryExecutionOptions,
   RuntimeResolveContextOptions,
@@ -30,6 +31,9 @@ export interface QueryRuntimeDeps {
   scratchpadStore: ScratchpadStore;
   workerRegistry: WorkerRegistry;
   permissionEngine: PermissionEngine;
+  /** Synchronously record a progress boundary before reporting it to the caller. */
+  checkpoint?: () => void;
+  streamTurn?: typeof processMessageStream;
 }
 
 function bindSessionContext(context: GordonContext, session: RuntimeSessionContext): GordonContext {
@@ -38,6 +42,43 @@ function bindSessionContext(context: GordonContext, session: RuntimeSessionConte
     userId: session.resourceId ?? context.userId,
     threadId: session.threadId ?? context.threadId,
   };
+}
+
+function priorToolEvidence(
+  entries: ReturnType<TranscriptStore["list"]>,
+  turnId: string,
+): NonNullable<ProcessMessageStreamOptions["interruptedEvidence"]> {
+  type Entry = NonNullable<ProcessMessageStreamOptions["interruptedEvidence"]>[number];
+  const receipts = new Map<string, Entry>();
+  const isReference = (value: unknown): value is string =>
+    typeof value === "string" && /^[A-Za-z0-9._:-]{1,140}$/.test(value);
+  for (const entry of entries) {
+    if (entry.role !== "tool" || entry.metadata?.turnId !== turnId) continue;
+    const callId = entry.metadata.toolCallId;
+    const [eventType, tool] = entry.content.split(":");
+    if (!isReference(callId) || !isReference(tool)) continue;
+    if (eventType !== "tool_call_start" && eventType !== "tool_call_end") continue;
+    const result = entry.metadata.toolResult;
+    const snapshotId =
+      typeof result === "object" && result !== null && "snapshotId" in result
+        ? result.snapshotId
+        : undefined;
+    const succeeded = entry.metadata.toolSucceeded;
+    receipts.set(callId, {
+      callId,
+      tool,
+      state:
+        eventType === "tool_call_start"
+          ? "started"
+          : succeeded === true
+            ? "measured"
+            : succeeded === false
+              ? "failed"
+              : "unmeasured",
+      ...(isReference(snapshotId) && { snapshotId }),
+    });
+  }
+  return [...receipts.values()].slice(-8);
 }
 
 export class QueryRuntime {
@@ -56,6 +97,16 @@ export class QueryRuntime {
     options: RuntimeQueryExecutionOptions = {},
   ): AsyncGenerator<StreamEvent, void> {
     const context = await this.resolveContext(session, options);
+    const restored = this.deps.runtimeStore.getState();
+    const interrupted =
+      restored.stream.lastEventType === "interrupted" &&
+      Boolean(restored.stream.turnId && session.threadId && session.resourceId) &&
+      restored.stream.threadId === session.threadId &&
+      restored.stream.resourceId === session.resourceId;
+    const interruptedEvidence =
+      interrupted && restored.stream.turnId
+        ? priorToolEvidence(this.deps.transcriptStore.list(), restored.stream.turnId)
+        : undefined;
     const runtimeQueryTool = this.deps.toolRegistry.ensure("runtime_query_stream");
     await this.toolInvoker.prepare("runtime_query_stream", context, {
       ...this.buildInvocationInput(session, options),
@@ -65,45 +116,66 @@ export class QueryRuntime {
       ...this.deps.runtimeStore.getState().permissionScopes,
       runtimeQueryTool.permissionScope,
     ]);
-    this.deps.runtimeStore.startStream({ session, userMessage });
+    const turnId = this.deps.runtimeStore.startStream({ session, userMessage }).stream.turnId;
     this.deps.transcriptStore.append({
       role: "user",
       content: userMessage,
       metadata: {
         threadId: session.threadId,
         resourceId: session.resourceId,
+        turnId,
         uiVariant: "user",
       },
     });
 
     let fullResponse = "";
+    let terminal = false;
     try {
-      const stream = processMessageStream(
+      this.deps.checkpoint?.();
+      const stream = (this.deps.streamTurn ?? processMessageStream)(
         userMessage,
         context,
         session.threadId,
         session.resourceId,
-        { signal: options.signal },
+        { signal: options.signal, interrupted, interruptedEvidence },
       );
       for await (const event of stream) {
+        if (this.deps.runtimeStore.getState().stream.turnId !== turnId) {
+          throw new Error("Agent stream was superseded by another turn");
+        }
         this.applyStreamEvent(session, event);
         if (event.type === "text_delta" && event.content) {
           fullResponse += event.content;
         }
+        if (event.type === "done") {
+          terminal = true;
+          const response = event.content || fullResponse;
+          if (response.trim()) {
+            this.deps.transcriptStore.append({
+              role: "assistant",
+              content: response,
+              metadata: {
+                threadId: session.threadId,
+                resourceId: session.resourceId,
+                turnId,
+                activeAgent: this.deps.runtimeStore.getState().stream.activeAgent,
+                uiVariant: "gordon",
+              },
+            });
+          }
+          this.deps.runtimeStore.completeStream(response);
+          this.deps.checkpoint?.();
+        } else if (event.type === "error" || event.type === "cancelled") {
+          terminal = true;
+          this.deps.checkpoint?.();
+        } else if (event.type === "tool_call_start" || event.type === "tool_call_end") {
+          this.deps.checkpoint?.();
+        }
         yield event;
       }
-      if (fullResponse.trim().length > 0) {
-        this.deps.transcriptStore.append({
-          role: "assistant",
-          content: fullResponse,
-          metadata: {
-            activeAgent: this.deps.runtimeStore.getState().stream.activeAgent,
-            uiVariant: "gordon",
-          },
-        });
-      }
-      this.deps.runtimeStore.completeStream(fullResponse);
+      if (!terminal) throw new Error("Agent stream ended before a terminal event");
     } catch (error) {
+      if (this.deps.runtimeStore.getState().stream.turnId !== turnId) throw error;
       const message = error instanceof Error ? error.message : String(error);
       this.deps.transcriptStore.append({
         role: "system",
@@ -114,7 +186,17 @@ export class QueryRuntime {
         },
       });
       this.deps.runtimeStore.failStream(message);
+      this.deps.checkpoint?.();
       throw error;
+    } finally {
+      const current = this.deps.runtimeStore.getState().stream;
+      if (current.turnId === turnId && current.status === "running") {
+        this.deps.runtimeStore.failStream(
+          "Turn interrupted before a terminal result",
+          "interrupted",
+        );
+        this.deps.checkpoint?.();
+      }
     }
   }
 
@@ -352,6 +434,11 @@ export class QueryRuntime {
             metadata: {
               toolArgs: event.toolArgs,
               toolResult: event.toolResult,
+              toolCallId: event.toolCallId,
+              toolSucceeded: event.toolSucceeded,
+              threadId: session.threadId,
+              resourceId: session.resourceId,
+              turnId: this.deps.runtimeStore.getState().stream.turnId,
               toolSpec: tool,
             },
           });
@@ -361,6 +448,11 @@ export class QueryRuntime {
             metadata: {
               toolArgs: event.toolArgs,
               toolResult: event.toolResult,
+              toolCallId: event.toolCallId,
+              toolSucceeded: event.toolSucceeded,
+              threadId: session.threadId,
+              resourceId: session.resourceId,
+              turnId: this.deps.runtimeStore.getState().stream.turnId,
               toolSpec: tool,
               uiVariant: "tool",
             },
