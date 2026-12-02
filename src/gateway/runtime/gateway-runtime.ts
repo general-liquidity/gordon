@@ -487,9 +487,21 @@ export class GatewayRuntime {
 
       const runtime = StrategyRuntime.getInstance();
       const portfolioState = runtime.getPortfolioState();
+      const drawdown = {
+        basis: "strategy_runtime" as const,
+        strategyRuntimePercent:
+          portfolioState.total_capital > 0 &&
+          Number.isFinite(portfolioState.portfolio_drawdown_percent)
+            ? portfolioState.portfolio_drawdown_percent
+            : null,
+        // The portfolio builder's high-water tracker is process-wide. Do not
+        // substitute this diagnostic for a scope-specific breaker measurement.
+        snapshotTrackerPercent: portfolioContext.currentDrawdown,
+        snapshotTrackerScope: "process" as const,
+      };
 
       const input = {
-        portfolioDrawdownPercent: portfolioState.portfolio_drawdown_percent,
+        portfolioDrawdownPercent: drawdown.strategyRuntimePercent,
         maxPortfolioDrawdownPercent: context.config?.riskManagement?.maxDrawdownPercent ?? 15,
         correlationShockPercent: liveData.correlationShockPercent,
         maxCorrelationShockPercent: 15,
@@ -560,10 +572,19 @@ export class GatewayRuntime {
           proof,
           autoDisarmed: true,
           liquidation,
+          drawdown,
         };
       }
 
-      return { evaluated: true, tripped: false, triggers: [] };
+      return {
+        evaluated: drawdown.strategyRuntimePercent !== null,
+        tripped: false,
+        triggers: [],
+        drawdown,
+        ...(drawdown.strategyRuntimePercent === null
+          ? { reason: "Strategy-runtime drawdown unavailable without a capital baseline" }
+          : {}),
+      };
     });
 
     // ---- v0.75 Feature Handlers ----

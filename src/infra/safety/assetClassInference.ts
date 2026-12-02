@@ -79,6 +79,10 @@ const FIAT_CODES = new Set([
   "THB",
 ]);
 
+export function isFiatCurrency(code: string): boolean {
+  return FIAT_CODES.has(code);
+}
+
 // Precious-metal ISO-4217 codes (X-prefixed): XAU=gold, XAG=silver,
 // XPT=platinum, XPD=palladium. (GLD/SLV ETFs are deliberately NOT here —
 // those are us_equity and classified by venue/catalog.)
@@ -110,7 +114,7 @@ export function inferAssetClassFromSymbol(symbol: string | undefined | null): In
 
   // FX: exactly two ISO-4217 fiat codes (EURUSD, GBPJPY). The fiat check rejects
   // crypto-looking 6-letter strings (BTC/ETH/etc. aren't fiat codes).
-  if (s.length === 6 && FIAT_CODES.has(s.slice(0, 3)) && FIAT_CODES.has(s.slice(3, 6))) {
+  if (s.length === 6 && isFiatCurrency(s.slice(0, 3)) && isFiatCurrency(s.slice(3, 6))) {
     return "fx";
   }
 

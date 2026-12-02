@@ -117,6 +117,16 @@ describe("resetOrphanedRunningCommands", () => {
     expect(getRow(id).status).toBe("failed");
   });
 
+  it("does not replay an interrupted breaker command that may have acted", () => {
+    const id = enqueueCommand({
+      envelope: makeEnvelope("sess-breaker-recovery", "circuit_breaker.evaluate"),
+    });
+    dequeueNextCommand("sess-breaker-recovery");
+    resetOrphanedRunningCommands();
+    expect(getRow(id).status).toBe("failed");
+    expect(getRow(id).lastError).toContain("not crash-retry-safe");
+  });
+
   it("fails retry-safe entries whose attempts are exhausted", () => {
     const id = enqueueCommand({
       envelope: makeEnvelope("sess-exhausted", "capital.refresh"),

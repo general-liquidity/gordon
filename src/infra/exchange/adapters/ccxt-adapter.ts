@@ -63,6 +63,7 @@ import type {
   AccountInfo,
   AccountDetails,
   Balance,
+  BalanceValuationMark,
   OrderParams,
   Order,
   OrderType,
@@ -92,6 +93,7 @@ import type { Candle } from "../../../types/index.ts";
 import { CcxtWebSocketImpl } from "./ccxt-websocket.ts";
 import { SandboxNotSupportedError, assertSandboxSupported } from "../sandboxSupport.ts";
 import { isKillSwitchesEnabled, isExecutionAllowed } from "../../safety/killSwitches.ts";
+import { isFiatCurrency } from "../../safety/assetClassInference.ts";
 
 /**
  * Conservative default leverage cap when the operator has not set
@@ -881,21 +883,41 @@ export class CcxtAdapter
     let totalUsdtValue = 0;
     const tickers = await this.get24hrTickers();
     const priceMap = new Map(tickers.map((t) => [t.symbol, t.lastPrice]));
+    const valuationMarks: Record<string, BalanceValuationMark> = Object.create(null);
     for (const balance of nonZeroBalances) {
       if (stableAssets.has(balance.asset)) {
         totalUsdtValue += balance.total;
         continue;
       }
 
-      const price = priceMap.get(`${balance.asset}/USDT`) ?? priceMap.get(`${balance.asset}/USD`);
-      if (!(typeof price === "number" && Number.isFinite(price) && price > 0)) {
+      const routes = [
+        { symbol: `${balance.asset}/USDT`, inverse: false },
+        { symbol: `${balance.asset}/USD`, inverse: false },
+        ...(isFiatCurrency(balance.asset)
+          ? [
+              { symbol: `USDT/${balance.asset}`, inverse: true },
+              { symbol: `USD/${balance.asset}`, inverse: true },
+            ]
+          : []),
+      ];
+      let mark: BalanceValuationMark | undefined;
+      for (const { symbol, inverse } of routes) {
+        const price = priceMap.get(symbol);
+        if (price === undefined || !Number.isFinite(price) || price <= 0) continue;
+        const quotePerUnit = inverse ? 1 / price : price;
+        if (!Number.isFinite(quotePerUnit) || quotePerUnit <= 0) continue;
+        mark = { symbol: fromCcxtSymbol(symbol), quotePerUnit };
+        break;
+      }
+      if (!mark) {
         throw new Error(
-          `Cannot value positive ${balance.asset} balance: no positive ${balance.asset}/USDT or ${balance.asset}/USD ticker`,
+          `Cannot value positive ${balance.asset} balance: no usable USD-equivalent ticker (${routes.map((r) => r.symbol).join(", ")})`,
         );
       }
-      totalUsdtValue += balance.total * price;
+      valuationMarks[balance.asset] = mark;
+      totalUsdtValue += balance.total * mark.quotePerUnit;
     }
-    return { accountInfo, totalUsdtValue, nonZeroBalances };
+    return { accountInfo, totalUsdtValue, nonZeroBalances, valuationMarks };
   }
 
   async getRecentTrades(symbol: string, limit = 20): Promise<PublicTrade[]> {

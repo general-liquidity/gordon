@@ -379,6 +379,24 @@ describe("CcxtAdapter — account (mocked)", () => {
     expect(details.nonZeroBalances.map((balance) => balance.asset)).toEqual(["USDT", "BTC"]);
   });
 
+  it.each([
+    ["GBP/USD", 1.25, "GBPUSD"],
+    ["USD/GBP", 0.8, "USDGBP"],
+    ["USDT/GBP", 0.8, "USDTGBP"],
+  ])("gets a GBP cash mark from %s", async (symbol, price, expectedSymbol) => {
+    const adapter = CcxtAdapter.__forTesting(
+      "kraken",
+      makeMockClient({
+        fetchBalance: async () => ({ free: { GBP: 20 }, used: { GBP: 0 }, total: { GBP: 20 } }),
+        fetchTickers: async () => ({ [symbol]: { symbol, last: price } }),
+      }),
+    );
+
+    const details = await adapter.getFullAccountDetails();
+    expect(details.totalUsdtValue).toBe(25);
+    expect(details.valuationMarks?.GBP).toEqual({ symbol: expectedSymbol, quotePerUnit: 1.25 });
+  });
+
   it("getFullAccountDetails refuses an unpriced positive balance", async () => {
     const adapter = CcxtAdapter.__forTesting(
       "binance",

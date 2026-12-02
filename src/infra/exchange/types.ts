@@ -490,6 +490,13 @@ export interface AccountDetails {
   accountInfo: AccountInfo;
   totalUsdtValue: number;
   nonZeroBalances: Balance[];
+  valuationMarks?: Readonly<Record<string, BalanceValuationMark>>;
+}
+
+export interface BalanceValuationMark {
+  symbol: string;
+  /** USD-equivalent quote units per unit of the balance asset. */
+  quotePerUnit: number;
 }
 
 // ============================================================================

@@ -41,4 +41,29 @@ describe("PortfolioContextBuilder live snapshots", () => {
       "unpriced positive balances",
     );
   });
+
+  it("uses a snapshot FX mark for GBP cash without inventing a position", async () => {
+    const adapter = exchange({
+      getFullAccountDetails: async () => ({
+        totalUsdtValue: 25,
+        nonZeroBalances: [{ asset: "GBP", free: 18, locked: 2, total: 20 }],
+        valuationMarks: { GBP: { symbol: "GBPUSD", quotePerUnit: 1.25 } },
+      }),
+      getPrice: async () => {
+        throw new Error("risk must use the same mark that valued the snapshot");
+      },
+    });
+
+    const context = await new PortfolioContextBuilder().buildFromExchange(adapter);
+    expect(context.totalEquity).toBe(25);
+    expect(context.availableBalance).toBe(22.5);
+    expect(context.openPositions).toEqual([]);
+  });
+
+  it("does not omit a positive balance with a zero quote", async () => {
+    const adapter = exchange({ getPrice: async () => 0 });
+    await expect(new PortfolioContextBuilder().buildFromExchange(adapter)).rejects.toThrow(
+      "unpriced positive balances",
+    );
+  });
 });

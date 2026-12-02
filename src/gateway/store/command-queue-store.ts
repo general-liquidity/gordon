@@ -210,7 +210,6 @@ const CRASH_RETRY_SAFE_COMMANDS = new Set<string>([
   "reconcile.run",
   "capital.refresh",
   "regime.check",
-  "circuit_breaker.evaluate",
   "scan.run",
   "monitor.run_cycle",
   "learning.analyze_trade",

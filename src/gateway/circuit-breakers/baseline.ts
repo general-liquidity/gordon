@@ -8,7 +8,7 @@ export interface CircuitBreakerTrigger {
 }
 
 export interface BaselineCircuitBreakerInput {
-  portfolioDrawdownPercent: number;
+  portfolioDrawdownPercent: number | null;
   maxPortfolioDrawdownPercent: number;
   correlationShockPercent: number;
   maxCorrelationShockPercent: number;
@@ -26,7 +26,10 @@ export function evaluateBaselineCircuitBreakers(
 ): BaselineCircuitBreakerResult {
   const triggers: CircuitBreakerTrigger[] = [];
 
-  if (input.portfolioDrawdownPercent >= input.maxPortfolioDrawdownPercent) {
+  if (
+    input.portfolioDrawdownPercent !== null &&
+    input.portfolioDrawdownPercent >= input.maxPortfolioDrawdownPercent
+  ) {
     triggers.push({
       name: "portfolio_drawdown",
       current: input.portfolioDrawdownPercent,

@@ -10,6 +10,7 @@ import { z } from "zod";
 import { createModuleLogger } from "../../infra/logger/index.ts";
 import type { Exchange } from "../../infra/exchange/types.ts";
 import type { BrokerAdapter } from "../../infra/broker/types.ts";
+import { isFiatCurrency } from "../../infra/safety/assetClassInference.ts";
 import { dailyLimitTracker } from "../risk-management/daily-limits.ts";
 import { drawdownTracker } from "../risk-management/drawdown-tracker.ts";
 
@@ -75,7 +76,7 @@ export class PortfolioContextBuilder {
       // The account snapshot already carries free/locked totals. Re-querying
       // each stable asset can mix timestamps and used to swallow an adapter
       // failure as a fabricated zero cash balance.
-      const availableBalance = accountDetails.nonZeroBalances
+      let availableBalance = accountDetails.nonZeroBalances
         .filter((balance) => stableAssets.includes(balance.asset))
         .reduce((sum, balance) => sum + balance.free, 0);
 
@@ -88,8 +89,22 @@ export class PortfolioContextBuilder {
       const unpriced: Error[] = [];
       for (const balance of nonStable) {
         try {
-          const symbol = `${balance.asset}USDT`;
-          const currentPrice = await adapter.getPrice(symbol);
+          const mark = accountDetails.valuationMarks
+            ? Object.hasOwn(accountDetails.valuationMarks, balance.asset)
+              ? accountDetails.valuationMarks[balance.asset]
+              : undefined
+            : {
+                symbol: `${balance.asset}USDT`,
+                quotePerUnit: await adapter.getPrice(`${balance.asset}USDT`),
+              };
+          if (!mark || !Number.isFinite(mark.quotePerUnit) || mark.quotePerUnit <= 0) {
+            throw new Error("Missing or non-positive valuation mark");
+          }
+          const { symbol, quotePerUnit: currentPrice } = mark;
+          if (isFiatCurrency(balance.asset)) {
+            availableBalance += balance.free * currentPrice;
+            continue;
+          }
           const positionValue = balance.total * currentPrice;
 
           // Only include positions with meaningful value (> $1)
