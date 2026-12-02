@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { existsSync } from "node:fs";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -21,6 +20,7 @@ import {
   resetLoopSignals,
 } from "./runtimeHarness.ts";
 import type { GordonContext } from "../types.ts";
+import { readToolEvidence, toolEvidenceScope } from "../../context/toolEvidence.ts";
 
 let tempDatabaseDir = "";
 
@@ -98,14 +98,17 @@ describe("runtimeHarness", () => {
     expect(formatRecoveryGuidance(guidance)).toContain("Try:");
   });
 
-  it("offloads large tool payloads to scratch files", async () => {
-    const context = createContext();
+  it("offloads scoped read-only payloads but never replaces a protective result", async () => {
+    const context = createContext({ userId: "evidence-fixture" });
     const largePayload = { text: "x".repeat(4000) };
-    const optimized = await optimizeToolResultForContext(context, "large_tool", largePayload);
+    const optimized = await optimizeToolResultForContext(context, "get_news", largePayload, "call-fixture");
 
     expect(optimized.offloaded).toBeTrue();
-    expect(optimized.scratchFile).toBeDefined();
-    expect(existsSync(optimized.scratchFile!)).toBeTrue();
+    expect(optimized.scratchFile).toBeUndefined();
+    expect(readToolEvidence(toolEvidenceScope(context), optimized.evidenceId!, { kind: "text" }).ok).toBe(true);
+    expect((await optimizeToolResultForContext(context, "get_news", largePayload)).result).toBe(largePayload);
+    const exact = { ...largePayload, stop_loss: 1.23456789012345, receipt: "plan-receipt" };
+    expect((await optimizeToolResultForContext(context, "backtest", exact, "receipt-call")).result).toBe(exact);
   });
 
   it("builds bounded trading reminders from venue failures and recent failure classes", () => {

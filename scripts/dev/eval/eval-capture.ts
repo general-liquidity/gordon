@@ -12,12 +12,14 @@ import {
   captureCohort,
   capturePlan,
   describeCapture,
+  IncompleteCohortError,
   parseCapturedCohort,
 } from "../../../src/infra/domain/evals/harness/live/cohort.ts";
 import { comparisonFromFile } from "../../../src/infra/domain/evals/harness/live/comparison.ts";
 import { evidenceDigest } from "../../../src/infra/domain/evals/harness/live/evidence.ts";
 import { withEvalSandbox } from "../../../src/infra/domain/evals/harness/live/sandbox.ts";
 import { KEEPER_FLAGS } from "../../../src/infra/agents/tools/runtime/flow/system.ts";
+import { backtestBuildDigest } from "../../../src/infra/data/backtestReplay.ts";
 
 const ROOT = resolve(import.meta.dir, "../../..");
 const HELP = [
@@ -44,7 +46,7 @@ function runtimeSettingsDigest(): string {
             key,
           ) ||
           /^GORDON_MODEL_(ORCHESTRATOR|EXECUTOR|RESEARCHER)$/.test(key) ||
-          /^GORDON_(TOOL_TIER|HARNESS_PROFILES|HARNESS_(ANTHROPIC|OPENAI|GOOGLE|XAI)_SUFFIX)$/.test(key),
+          /^GORDON_(TOOL_TIER|HARNESS_PROFILES|HARNESS_(ANTHROPIC|OPENAI|GOOGLE|XAI)_SUFFIX|RUN_MAX_(REQUESTS|TOKENS|SECONDS|USD))$/.test(key),
       ),
     ),
   );
@@ -129,6 +131,8 @@ async function main(args: string[]): Promise<void> {
       .digest("hex"),
     runtime: `bun/${Bun.version};${process.platform}/${process.arch}`,
     settingsDigest: runtimeSettingsDigest(),
+    buildDigest: await backtestBuildDigest(),
+    requestEvidenceVersion: 1 as const,
   };
   await withEvalSandbox(async (sandbox) => {
     const setup = { scenarios, variant, repeats, sandbox, harness };
@@ -142,7 +146,12 @@ async function main(args: string[]): Promise<void> {
       process.env.GORDON_EVAL_COMPARISON?.trim(),
       process.env.GORDON_EVAL_COMPARISON_SHA256?.trim(),
     );
-    const cohort = await captureCohort({ ...setup, comparison });
+    const cohort = await captureCohort({ ...setup, comparison }).catch((error: unknown) => {
+      if (error instanceof IncompleteCohortError) {
+        writeNewFile(target!, error.artifact);
+      }
+      throw error;
+    });
     if (
       git("status", "--porcelain", "--untracked-files=normal") ||
       git("rev-parse", "HEAD") !== harness.sourceRevision

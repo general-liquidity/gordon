@@ -38,6 +38,7 @@ import {
 } from "../agentHelpers.ts";
 import { getHarnessSuffixForModel, isHarnessProfilesEnabled } from "../profiles/harnessProfile.ts";
 import { getGordonToolProfile, type GordonToolProfile } from "../profiles/toolProfile.ts";
+import { GordonModelEvidenceProcessor } from "../processors/model-evidence.ts";
 import { getSubagentProfileRegistry } from "../profiles/subagentProfileRegistry.ts";
 import {
   buildTaskDispatchTool,
@@ -475,6 +476,7 @@ export function getGordon(
       new TokenLimiterProcessor({ limit: 64000 }),
       new GordonHistoryCompactor(),
       ...nativeInputProcessorsForAgent(),
+      new GordonModelEvidenceProcessor("gordon"),
     ],
     outputProcessors: [gordonOutputSanitizer, ...nativeOutputProcessorsForAgent()],
   });

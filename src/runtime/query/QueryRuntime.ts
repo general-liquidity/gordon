@@ -22,6 +22,7 @@ import type { ScratchpadStore } from "../workers/ScratchpadStore.ts";
 import type { WorkerRegistry } from "../workers/WorkerRegistry.ts";
 import type { PermissionEngine } from "../permissions/PermissionEngine.ts";
 import { recoveryAccountRef } from "../session/RuntimeRecovery.ts";
+import { configuredSelection, isSessionReference, querySessionScope, sessionCommandLink, type SessionEventInput } from "../session/SessionEvents.ts";
 
 export interface QueryRuntimeDeps {
   resolveContext: (options: RuntimeResolveContextOptions) => Promise<GordonContext>;
@@ -34,6 +35,7 @@ export interface QueryRuntimeDeps {
   permissionEngine: PermissionEngine;
   /** Synchronously record a progress boundary before reporting it to the caller. */
   checkpoint?: () => void;
+  recordSessionEvent?: (scope: string, event: SessionEventInput) => string | null;
   streamTurn?: typeof processMessageStream;
 }
 
@@ -119,6 +121,7 @@ export class QueryRuntime {
     ]);
     const accountRef = recoveryAccountRef(context);
     const turnId = this.deps.runtimeStore.startStream({ session, userMessage, recoveryAccountRef: accountRef }).stream.turnId;
+    const journal = this.turnJournal(session, context, turnId, options.commandRequestId);
     this.deps.transcriptStore.append({
       role: "user",
       content: userMessage,
@@ -133,8 +136,10 @@ export class QueryRuntime {
 
     let fullResponse = "";
     let terminal = false;
+    let endedWithoutTerminal = false;
     try {
       this.deps.checkpoint?.();
+      journal.phase("turn.started");
       const stream = (this.deps.streamTurn ?? processMessageStream)(
         userMessage,
         context,
@@ -144,9 +149,14 @@ export class QueryRuntime {
       );
       for await (const event of stream) {
         if (this.deps.runtimeStore.getState().stream.turnId !== turnId) {
+          endedWithoutTerminal = true;
           throw new Error("Agent stream was superseded by another turn");
         }
         this.applyStreamEvent(session, event);
+        if (isSessionReference(event.toolCallId) && isSessionReference(event.toolName)) {
+          if (event.type === "tool_call_start") journal.tool("tool.started", event.toolCallId, event.toolName);
+          if (event.type === "tool_call_end") journal.tool("tool.ended", event.toolCallId, event.toolName, event.toolSucceeded);
+        }
         if (event.type === "text_delta" && event.content) {
           fullResponse += event.content;
         }
@@ -168,17 +178,24 @@ export class QueryRuntime {
             });
           }
           this.deps.runtimeStore.completeStream(response);
+          journal.phase("turn.completed");
           this.deps.checkpoint?.();
         } else if (event.type === "error" || event.type === "cancelled") {
           terminal = true;
+          journal.phase(event.type === "cancelled" ? "turn.interrupted" : "turn.failed");
           this.deps.checkpoint?.();
         } else if (event.type === "tool_call_start" || event.type === "tool_call_end") {
           this.deps.checkpoint?.();
         }
         yield event;
       }
-      if (!terminal) throw new Error("Agent stream ended before a terminal event");
+      if (!terminal) {
+        endedWithoutTerminal = true;
+        throw new Error("Agent stream ended before a terminal event");
+      }
     } catch (error) {
+      const interruption = endedWithoutTerminal || options.signal?.aborted === true;
+      journal.phase(interruption ? "turn.interrupted" : "turn.failed");
       if (this.deps.runtimeStore.getState().stream.turnId !== turnId) throw error;
       const message = error instanceof Error ? error.message : String(error);
       this.deps.transcriptStore.append({
@@ -189,12 +206,13 @@ export class QueryRuntime {
           uiVariant: "system",
         },
       });
-      this.deps.runtimeStore.failStream(message);
+      this.deps.runtimeStore.failStream(message, interruption ? "interrupted" : "error");
       this.deps.checkpoint?.();
       throw error;
     } finally {
       const current = this.deps.runtimeStore.getState().stream;
       if (current.turnId === turnId && current.status === "running") {
+        journal.phase("turn.interrupted");
         this.deps.runtimeStore.failStream(
           "Turn interrupted before a terminal result",
           "interrupted",
@@ -215,7 +233,8 @@ export class QueryRuntime {
       ...this.deps.runtimeStore.getState().permissionScopes,
       runtimeQueryTool.permissionScope,
     ]);
-    this.deps.runtimeStore.startStream({ session, userMessage });
+    const turnId = this.deps.runtimeStore.startStream({ session, userMessage, recoveryAccountRef: recoveryAccountRef(context) }).stream.turnId;
+    const journal = this.turnJournal(session, context, turnId, options.commandRequestId);
     this.deps.transcriptStore.append({
       role: "user",
       content: userMessage,
@@ -230,8 +249,10 @@ export class QueryRuntime {
         {
           ...this.buildInvocationInput(session, options),
           args: { userMessage },
-          executor: async () =>
-            processMessage(userMessage, context, session.threadId, session.resourceId),
+          executor: async () => {
+            journal.phase("turn.started");
+            return processMessage(userMessage, context, session.threadId, session.resourceId);
+          },
         },
       );
       const result = invocation.result;
@@ -244,10 +265,12 @@ export class QueryRuntime {
         },
       });
       this.deps.runtimeStore.completeStream(result.response);
+      journal.phase("turn.completed");
       return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.deps.runtimeStore.failStream(message);
+      journal.phase("turn.failed");
       throw error;
     }
   }
@@ -271,7 +294,8 @@ export class QueryRuntime {
       ...this.deps.runtimeStore.getState().permissionScopes,
       runtimeQueryTool.permissionScope,
     ]);
-    this.deps.runtimeStore.startStream({ session, userMessage });
+    const turnId = this.deps.runtimeStore.startStream({ session, userMessage, recoveryAccountRef: recoveryAccountRef(context) }).stream.turnId;
+    const journal = this.turnJournal(session, context, turnId, options.commandRequestId);
     this.deps.transcriptStore.append({
       role: "user",
       content: userMessage,
@@ -291,14 +315,16 @@ export class QueryRuntime {
       }>("runtime_query_structured", context, {
         ...this.buildInvocationInput(session, options),
         args: { userMessage, structured: true },
-        executor: async () =>
-          processStructuredMessage(
+        executor: async () => {
+          journal.phase("turn.started");
+          return processStructuredMessage(
             userMessage,
             schema,
             context,
             session.threadId,
             session.resourceId,
-          ),
+          );
+        },
       });
       const result = invocation.result;
       this.deps.transcriptStore.append({
@@ -311,12 +337,34 @@ export class QueryRuntime {
         },
       });
       this.deps.runtimeStore.completeStream(JSON.stringify(result.data));
+      journal.phase("turn.completed");
       return result;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.deps.runtimeStore.failStream(message);
+      journal.phase("turn.failed");
       throw error;
     }
+  }
+
+  private turnJournal(session: RuntimeSessionContext, context: GordonContext, turnId: string | undefined, commandRequestId?: string) {
+    const scope = querySessionScope(session, context);
+    const write = (event: SessionEventInput) => scope ? this.deps.recordSessionEvent?.(scope, event) : null;
+    const accepted = turnId && write({ kind: "turn.accepted", turnId,
+      ...(isSessionReference(commandRequestId) && isSessionReference(session.sessionId) &&
+        { commandId: sessionCommandLink(session.sessionId, commandRequestId) }),
+      selection: configuredSelection(context.config?.modelConfig),
+    });
+    return {
+      phase: (kind: "turn.started" | "turn.completed" | "turn.failed" | "turn.interrupted") => {
+        if (turnId && accepted) write({ kind, turnId });
+      },
+      tool: (kind: "tool.started" | "tool.ended", callId: string, tool: string, success?: boolean) => {
+        if (!turnId || !accepted) return;
+        if (kind === "tool.started") write({ kind, turnId, callId, tool });
+        else write({ kind, turnId, callId, tool, outcome: success === true ? "completed" : success === false ? "failed" : "unknown" });
+      },
+    };
   }
 
   async quickScan(
@@ -458,6 +506,7 @@ export class QueryRuntime {
               resourceId: session.resourceId,
               turnId: this.deps.runtimeStore.getState().stream.turnId,
               recoveryAccountRef: this.deps.runtimeStore.getState().stream.recoveryAccountRef,
+              toolEvidenceId: event.toolEvidenceId,
               toolSpec: tool,
               uiVariant: "tool",
             },

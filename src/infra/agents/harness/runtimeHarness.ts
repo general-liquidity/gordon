@@ -1,9 +1,7 @@
-import { mkdir, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import os from "node:os";
-import path from "node:path";
 import { listActionLogEntries } from "../../action-log/store.ts";
-import { digestLargeResult } from "./resultDigest.ts";
+import { canCaptureToolEvidence, toolEvidenceScope } from "../../context/toolEvidence.ts";
+import { evidencePointer, persistLargeResult } from "../../context/toolResultStorage.ts";
 import type { GordonContext } from "../types.ts";
 import {
   determineWorkflowPhase,
@@ -60,6 +58,7 @@ export interface OptimizedToolResult {
   result: unknown;
   offloaded: boolean;
   scratchFile?: string;
+  evidenceId?: string;
   previewText?: string;
   bytes?: number;
 }
@@ -110,7 +109,6 @@ const CYCLE_MAX_LEN = 5;
 const CYCLE_MIN_REPEATS = 2;
 /** @deprecated use per-tool-family limits via getToolFamilyLimit() */
 export const TOOL_RESULT_INLINE_LIMIT = 2500;
-const TOOL_RESULT_PREVIEW_LIMIT = 600;
 
 // Per-tool-family inline limits (chars). Trading payloads vary widely in noise level.
 const TOOL_RESULT_LIMITS: Record<string, number> = {
@@ -792,23 +790,6 @@ export function formatRecoveryGuidance(guidance: RecoveryGuidance): string {
   return lines.join("\n");
 }
 
-function buildPreviewText(serialized: string, result?: unknown): string {
-  if (serialized.length <= TOOL_RESULT_PREVIEW_LIMIT) {
-    return serialized;
-  }
-  // For a large tabular result, a sample-with-totals digest beats a blind
-  // head-slice — the model gets the row count + column aggregates + a sample
-  // instead of just the first N chars. Falls back to truncation otherwise.
-  if (result !== undefined) {
-    const digest = digestLargeResult(result, {
-      sampleRows: 4,
-      maxChars: TOOL_RESULT_PREVIEW_LIMIT * 2,
-    });
-    if (digest) return digest;
-  }
-  return `${serialized.slice(0, TOOL_RESULT_PREVIEW_LIMIT)}…`;
-}
-
 function extractSymbolFromUnknownResult(result: unknown): string | undefined {
   if (!result || typeof result !== "object") {
     return undefined;
@@ -905,80 +886,41 @@ function extractPlanningTasks(result: unknown, toolName: string): string[] {
   return [...new Set(tasks)];
 }
 
-/**
- * Tool name patterns whose output is known to be noisy/verbose and benefits
- * from error-only filtering when GORDON_ERROR_ONLY_FILTER is on. Conservative
- * allow-list — filtering anything market-data or strategy-related is wrong
- * because the agent needs the full signal, not just errors.
- */
-const ERROR_ONLY_FILTERABLE_TOOLS = new Set<string>([
-  "run_test",
-  "run_verification",
-  "run_typecheck",
-  "run_lint",
-  "reconcile_position",
-  "reconcile_orders",
-  "validate_strategy",
-  "verify_plan",
-  "check_balances",
-]);
-
+/** Scope and call identity come from the runtime, never the tool output or model. */
 export async function optimizeToolResultForContext(
   context: GordonContext,
   toolName: string,
   result: unknown,
+  toolCallId?: string,
 ): Promise<OptimizedToolResult> {
   let serialized: string;
   try {
-    serialized = typeof result === "string" ? result : JSON.stringify(result, null, 2);
+    serialized = typeof result === "string" ? result : (JSON.stringify(result) ?? "");
   } catch {
-    serialized = String(result);
+    return { result, offloaded: false };
   }
-
-  // R2 wire: when this tool is in the conservative filterable allow-list,
-  // run the filter first so success-only output collapses to a single OK
-  // line and only error lines reach the agent. Failures here must not
-  // break the path — catch and fall through to the raw result.
-  try {
-    const { filterOutputForAgent } = await import("../runtime/errorOnlyOutputFilter.ts");
-    if (ERROR_ONLY_FILTERABLE_TOOLS.has(toolName)) {
-      serialized = filterOutputForAgent(serialized, { contextBefore: 2, contextAfter: 1 });
-    }
-  } catch {
-    // filter unavailable — fall through with raw result
-  }
-
   const bytes = Buffer.byteLength(serialized, "utf8");
-  const inlineLimit = getToolFamilyLimit(toolName);
-  if (bytes <= inlineLimit) {
+  const inline: OptimizedToolResult = { result, offloaded: false, bytes };
+  // Do not preview protected/unclassified results from this projection. The
+  // original carries authoritative fields and its normal presentation path.
+  const scope = toolEvidenceScope(context);
+  if (!scope || !toolCallId || bytes < 2000 || !canCaptureToolEvidence(toolName, result)) return inline;
+  try {
+    // Capture before the provider history compactor ever sees this call. Only
+    // transform oversized results after the redacted copy commits.
+    const retained = persistLargeResult(toolName, toolCallId, serialized, scope);
+    if (bytes <= getToolFamilyLimit(toolName)) {
+      return { ...inline, evidenceId: retained.metadata.evidenceId, previewText: retained.preview };
+    }
     return {
-      result,
-      offloaded: false,
-      previewText: buildPreviewText(serialized, result),
-      bytes,
-    };
-  }
-
-  // threadId is peer-supplied on the ACP path (`acp-${sessionId}`); basename
-  // it so a traversal id like `acp-../../x` cannot escape the scratch root.
-  const dir = path.join(os.tmpdir(), "gordon-tool-results", path.basename(getThreadKey(context)));
-  await mkdir(dir, { recursive: true });
-  const filename = `${Date.now()}-${toolName}.json`;
-  const scratchFile = path.join(dir, filename);
-  await writeFile(scratchFile, serialized, "utf8");
-
-  return {
-    result: {
+      result: evidencePointer(retained),
       offloaded: true,
-      scratchFile,
-      preview: buildPreviewText(serialized, result),
-      bytes,
-      toolName,
-      recoverWith: "read_offloaded_result",
-    },
-    offloaded: true,
-    scratchFile,
-    previewText: buildPreviewText(serialized),
-    bytes,
-  };
+      evidenceId: retained.metadata.evidenceId,
+      previewText: retained.preview,
+      bytes: retained.metadata.bytes,
+    };
+  } catch {
+    // An unavailable or failed evidence write must not trim original data.
+    return inline;
+  }
 }

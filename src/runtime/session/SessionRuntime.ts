@@ -1,4 +1,5 @@
 import type { z } from "zod";
+import { randomUUID } from "node:crypto";
 import type {
   GordonContext,
   GordonRuntimeAccess,
@@ -38,6 +39,7 @@ import type { WorkerRegistry } from "../workers/WorkerRegistry.ts";
 import { createRuntimeSessionContext } from "./SessionContext.ts";
 import { SessionController } from "./SessionController.ts";
 import type { RuntimeRecoveryView } from "./RuntimeRecovery.ts";
+import { configuredSelection, currentSessionScope, isSessionReference, makeSessionScope, type SessionEventInput, type SessionReplay } from "./SessionEvents.ts";
 import { emitHook, runHooks } from "../../infra/hooks/engine.ts";
 import { resetActiveACELessonRevision } from "../../infra/agents/ace/activeRevision.ts";
 
@@ -111,6 +113,7 @@ export class SessionRuntime {
       workerRegistry: deps.workerRegistry,
       permissionEngine: deps.permissionEngine,
       checkpoint: () => this.persistNow(),
+      recordSessionEvent: (scope, event) => this.recordSessionEvent(scope, event),
       streamTurn: deps.streamTurn,
     });
   }
@@ -125,6 +128,51 @@ export class SessionRuntime {
 
   getTranscript(): ReturnType<TranscriptStore["list"]> {
     return this.transcriptStore.list();
+  }
+
+  private recordSessionEvent(scope: string, event: SessionEventInput): string | null {
+    try {
+      return this.persistence.recordSessionEvent(scope, event);
+    } catch {
+      // Recording a local observation must not turn a possibly completed
+      // external side effect into a handler exception and a resubmission.
+      return null;
+    }
+  }
+
+  readSessionEvents(accountRef?: string, after?: string, offline = false): SessionReplay {
+    const active = this.runtimeStore.getState().session;
+    const threadId = active.threadId ?? active.snapshot?.threadId ?? undefined;
+    const resourceId = active.resourceId ?? active.snapshot?.resourceId;
+    const scope = offline && isSessionReference(threadId) && isSessionReference(resourceId)
+      ? makeSessionScope(threadId, resourceId, "offline")
+      : currentSessionScope({ threadId, resourceId }, accountRef);
+    if (!scope) return { mode: "unavailable", reason: "invalid_scope" };
+    try {
+      return this.persistence.readSessionEvents(scope, after);
+    } catch {
+      return { mode: "unavailable", reason: "storage_unavailable" };
+    }
+  }
+
+  recordProviderSelectionChange(
+    previous: { provider?: string; model?: string } | undefined,
+    next: { provider?: string; model?: string },
+    accountRef?: string,
+  ): { selectionId: string; scope: string; cursor: string } | null {
+    const active = this.runtimeStore.getState().session;
+    const threadId = active.threadId ?? active.snapshot?.threadId;
+    const resourceId = active.resourceId ?? active.snapshot?.resourceId;
+    if (!isSessionReference(threadId) || !isSessionReference(resourceId)) return null;
+    // This fallback records the config change alone, never an unknown-account
+    // turn or a venue event. It can be read from the explicit offline scope.
+    const scope = currentSessionScope({ threadId, resourceId }, accountRef) ?? makeSessionScope(threadId, resourceId, "offline");
+    const selectionId = randomUUID();
+    const cursor = this.recordSessionEvent(scope, {
+      kind: "provider.selected", selectionId,
+      previous: configuredSelection(previous), next: configuredSelection(next),
+    });
+    return cursor ? { scope, selectionId, cursor } : null;
   }
 
   getRecoveryView(accountRef?: string, turnId?: string): RuntimeRecoveryView {
@@ -386,6 +434,11 @@ export class SessionRuntime {
     };
   }): void {
     if (options.runtimeState) {
+      const restored = options.runtimeState.stream;
+      if (restored.status === "running" && restored.turnId) {
+        const scope = currentSessionScope(restored, restored.recoveryAccountRef);
+        if (scope) this.recordSessionEvent(scope, { kind: "turn.interrupted", turnId: restored.turnId });
+      }
       if (options.runtimeState.tooling.tools.length > 0) {
         this.toolRegistry.registerExternalTools(
           options.runtimeState.tooling.tools.map((tool) => ({

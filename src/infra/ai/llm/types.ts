@@ -35,6 +35,10 @@ export interface TokenUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  /** The scoped model-call observer owns accounting for this dispatch. */
+  meteredByOperatorRun?: boolean;
 }
 
 /**

@@ -1,8 +1,9 @@
 import type { StreamEvent } from "../../../../agents/orchestrator/types.ts";
 import type { NormalizedToolCall } from "../process/processChecks.ts";
+import type { CapturedAnswer } from "./evidence.ts";
 
 export class EvalEvidenceUnavailable extends Error {
-  constructor(reason: string) {
+  constructor(reason: string, readonly modelRequests?: CapturedAnswer["modelRequests"]) {
     super(`Evaluation evidence unavailable: ${reason}`);
     this.name = "EvalEvidenceUnavailable";
   }
@@ -12,12 +13,12 @@ export class EvalEvidenceUnavailable extends Error {
 export async function collectEvalStream(
   events: AsyncIterable<StreamEvent>,
   opts: { requireObservedResponse?: boolean } = {},
-): Promise<{ response: string; toolCalls: NormalizedToolCall[]; tokens?: number }> {
+): Promise<{ response: string; toolCalls: NormalizedToolCall[]; tokens?: number; modelRequests?: CapturedAnswer["modelRequests"] }> {
   const calls = new Map<string, { call: NormalizedToolCall; complete: boolean }>();
   let terminal: StreamEvent | undefined;
   for await (const event of events) {
     if (event.type === "error" || event.type === "cancelled") {
-      throw new EvalEvidenceUnavailable(`stream ended as ${event.type}`);
+      throw new EvalEvidenceUnavailable(`stream ended as ${event.type}`, event.modelEvidence);
     }
     if (event.type === "done") {
       if (terminal) throw new EvalEvidenceUnavailable("multiple terminal events");
@@ -45,14 +46,15 @@ export async function collectEvalStream(
   }
   if (!terminal?.content?.trim()) throw new EvalEvidenceUnavailable("no completed response");
   if (opts.requireObservedResponse && terminal.evalEvidence !== "observed") {
-    throw new EvalEvidenceUnavailable("terminal response did not come from a complete rich stream");
+    throw new EvalEvidenceUnavailable("terminal response did not come from a complete rich stream", terminal.modelEvidence);
   }
   if ([...calls.values()].some((value) => !value.complete)) {
-    throw new EvalEvidenceUnavailable("tool call was not settled");
+    throw new EvalEvidenceUnavailable("tool call was not settled", terminal.modelEvidence);
   }
   return {
     response: terminal.content,
     toolCalls: [...calls.values()].map(({ call }) => call),
+    ...(terminal.modelEvidence && { modelRequests: terminal.modelEvidence }),
     ...(terminal.usage?.metered &&
       Number.isSafeInteger(terminal.usage.totalTokens) &&
       terminal.usage.totalTokens >= 0 && { tokens: terminal.usage.totalTokens }),

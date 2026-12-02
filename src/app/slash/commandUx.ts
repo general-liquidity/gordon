@@ -258,6 +258,7 @@ const SYSTEM_COMMANDS = new Set([
   "runtime-approvals",
   "approval-review",
   "recovery",
+  "session-events",
   "runtime-approve",
   "runtime-deny",
   "runtime-bridge",

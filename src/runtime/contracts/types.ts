@@ -288,6 +288,8 @@ export interface RuntimeQueryExecutionOptions {
   sessionId?: string;
   threadId?: string;
   resourceId?: string;
+  /** Local durable gateway request correlation, not an authorization token. */
+  commandRequestId?: string;
 }
 
 export type RuntimeStreamEvent = StreamEvent;

@@ -12,7 +12,9 @@ import {
   capturePlan,
   parseCapturedCohort,
   type CapturedCohort,
+  type IncompleteCapture,
 } from "./cohortEvidence.ts";
+import { EvalEvidenceUnavailable } from "./capture.ts";
 import { runScenarioLive, type RunScenarioLiveOptions } from "./runner.ts";
 import { buildPaperContext, type EvalSandbox } from "./sandbox.ts";
 import {
@@ -94,31 +96,52 @@ export function describeCapture(input: CaptureSetup) {
   return { variant: input.variant, repeats: input.repeats, environment, pins };
 }
 
+export class IncompleteCohortError extends Error {
+  constructor(readonly artifact: IncompleteCapture) {
+    super("Capture stopped before every planned attempt was verified. The diagnostic artifact is not scoreable.");
+    this.name = "IncompleteCohortError";
+  }
+}
+
 export async function captureCohort(input: CaptureSetup): Promise<CapturedCohort> {
   const { scenarios, variant, repeats, sandbox } = input;
   const { context, environment, pins, comparisonDigest } = prepareCapture(input);
   const runId = randomUUID();
+  const source = input.syntheticStream ? "synthetic" : "orchestrator";
   const trials: CapturedTrial[] = [];
   for (let repeat = 1; repeat <= repeats; repeat++) {
     for (const scenario of scenarios) {
-      const { capturedTrial } = await runScenarioLive(scenario, {
-        sandbox,
-        context,
-        dryRun: false,
-        variantLabel: variant,
-        threadId: randomUUID(),
-        capture: { pins, runId, repeat, comparisonDigest },
-        syntheticStream: input.syntheticStream,
-      });
-      if (!capturedTrial) throw new Error("Capture returned no exact attempt receipt");
-      trials.push(capturedTrial);
+      const threadId = randomUUID();
+      try {
+        const { capturedTrial } = await runScenarioLive(scenario, {
+          sandbox,
+          context,
+          dryRun: false,
+          variantLabel: variant,
+          threadId,
+          capture: { pins, runId, repeat, comparisonDigest },
+          syntheticStream: input.syntheticStream,
+          requireModelRequestEvidence: environment.harness.requestEvidenceVersion === 1,
+        });
+        if (!capturedTrial) throw new EvalEvidenceUnavailable("Capture returned no exact attempt receipt");
+        trials.push(capturedTrial);
+      } catch (error) {
+        if (environment.harness.requestEvidenceVersion !== 1) throw error;
+        const unavailable = error instanceof EvalEvidenceUnavailable;
+        throw new IncompleteCohortError({ kind: "capture-incomplete", formatVersion: 1, runId, variant,
+          source, repeats, environment, pins, comparisonDigest, planned: scenarios.length * repeats, retained: trials,
+          stoppedAt: { caseId: scenario.id, repeat, threadId,
+            code: unavailable ? "attempt_evidence_unavailable" : "attempt_failed",
+            ...(unavailable && error.modelRequests && { modelRequests: error.modelRequests }),
+          } });
+      }
     }
   }
   return parseCapturedCohort(
     {
       formatVersion: 2,
       runId,
-      source: input.syntheticStream ? "synthetic" : "orchestrator",
+      source,
       variant,
       repeats,
       pins,
@@ -169,6 +192,19 @@ export function prepareScoredCohorts(
 ): RunVariantInput[][] {
   const cohorts = [parseCapturedCohort(base, scenarios), parseCapturedCohort(candidate, scenarios)];
   const [a, b] = cohorts as [CapturedCohort, CapturedCohort];
+  if (a.environment.harness.requestEvidenceVersion !== b.environment.harness.requestEvidenceVersion) {
+    throw new Error("Recorded model request evidence must be present in both comparison arms or neither");
+  }
+  if (a.environment.harness.requestEvidenceVersion === 1 && a.source === "orchestrator" && b.source === "orchestrator") {
+    const slots = new Map(a.trials.map(({ binding, answer }) => [
+      JSON.stringify([binding.caseId, binding.repeat]), answer.modelRequests?.primaryServingDigest,
+    ] as const));
+    for (const { binding, answer } of b.trials) {
+      if (slots.get(JSON.stringify([binding.caseId, binding.repeat])) !== answer.modelRequests?.primaryServingDigest) {
+        throw new Error(`Primary serving identity differs for ${binding.caseId} repeat ${binding.repeat}`);
+      }
+    }
+  }
   if (
     a.variant === b.variant ||
     a.runId === b.runId ||

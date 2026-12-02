@@ -58,14 +58,28 @@ export const attemptBindingSchema = z
   .strict();
 export type AttemptBinding = z.infer<typeof attemptBindingSchema>;
 
+export const modelRequestEvidenceSchema = z.strictObject({
+  receiptId: z.string().uuid(), effectiveDigest: digest.nullable(), servingDigest: digest.nullable(),
+  primaryServingDigest: digest.nullable(), observedRequests: z.number().int().min(0).max(512),
+  coverage: z.enum(["provider_metadata", "request_boundary", "incomplete"]),
+  stopReason: z.enum(["budget_requests", "budget_tokens", "budget_time", "budget_usd", "budget_price_unknown",
+    "budget_usage_bound_unknown", "budget_invalid_configuration", "budget_session_halted"]).nullable(),
+});
+
 export const capturedAnswerSchema = z
   .object({
     response: z.string().refine((value) => value.trim().length > 0),
     latencyMs: z.number().finite().nonnegative(),
     tokens: z.number().int().nonnegative().optional(),
+    modelRequests: modelRequestEvidenceSchema.optional(),
   })
   .strict();
 export type CapturedAnswer = z.infer<typeof capturedAnswerSchema>;
+
+export function usableModelRequestEvidence(value: CapturedAnswer["modelRequests"]): boolean {
+  return Boolean(value && value.coverage !== "incomplete" && value.observedRequests > 0 && value.effectiveDigest &&
+    value.servingDigest && value.primaryServingDigest);
+}
 
 export const capturedTrialSchema = z
   .object({

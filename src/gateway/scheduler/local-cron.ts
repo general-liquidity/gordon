@@ -1,7 +1,9 @@
 import { createModuleLogger } from "../../infra/logger/index.ts";
 import {
   listSchedulerTasks,
+  recordSchedulerDispatchReference,
   updateSchedulerTaskRunState,
+  type SchedulerDispatchReference,
   type SchedulerTaskRecord,
 } from "../store/scheduler-store.ts";
 
@@ -79,13 +81,15 @@ export interface LocalCronSchedulerOptions {
 export class LocalCronScheduler {
   private readonly tickIntervalMs: number;
   private timer: ReturnType<typeof setInterval> | null = null;
-  private readonly onTrigger: (task: SchedulerTaskRecord) => Promise<void>;
+  private readonly onTrigger: (
+    task: SchedulerTaskRecord,
+  ) => Promise<void | SchedulerDispatchReference>;
   private readonly shouldRun: (task: SchedulerTaskRecord) => boolean;
   private running = false;
   private tickPromise: Promise<void> | null = null;
 
   constructor(
-    onTrigger: (task: SchedulerTaskRecord) => Promise<void>,
+    onTrigger: (task: SchedulerTaskRecord) => Promise<void | SchedulerDispatchReference>,
     options: LocalCronSchedulerOptions = {},
   ) {
     this.onTrigger = onTrigger;
@@ -126,10 +130,18 @@ export class LocalCronScheduler {
     });
 
     await forEachWithConcurrency(due, DUE_TASK_CONCURRENCY, async (task) => {
-      await this.onTrigger(task);
+      const receipt = await this.onTrigger(task);
       const lastRunAt = now.toISOString();
       const nextRunAt = computeNextRunAt(task.cronExpr, now);
       updateSchedulerTaskRunState(task.taskId, { lastRunAt, nextRunAt });
+      if (receipt) {
+        try {
+          recordSchedulerDispatchReference(task, lastRunAt, receipt);
+        } catch {
+          // A diagnostic write must not change tick advancement or retries.
+          logger.warn("Scheduler dispatch reference not recorded", { taskId: task.taskId });
+        }
+      }
       logger.debug("Scheduler task triggered", { taskId: task.taskId, nextRunAt });
     });
 

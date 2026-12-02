@@ -37,6 +37,8 @@
 
 import { Agent } from "@mastra/core/agent";
 import { TokenLimiterProcessor } from "@mastra/core/processors";
+import { GordonModelEvidenceProcessor } from "../processors/model-evidence.ts";
+import { currentOperatorModelRun } from "../orchestrator/modelRun.ts";
 import {
   buildTaskNotification,
   getDefaultAgentRegistry,
@@ -171,7 +173,7 @@ function defaultAgentFactory(config: {
     defaultOptions: {
       modelSettings: { maxOutputTokens: 8192 },
     },
-    inputProcessors: [new TokenLimiterProcessor({ limit: 16000 })],
+    inputProcessors: [new TokenLimiterProcessor({ limit: 16000 }), new GordonModelEvidenceProcessor("dynamic-subagent")],
   } as any) as unknown as DispatchableAgent;
 }
 
@@ -284,7 +286,10 @@ export async function dispatchSubagentTask(
     // non-steered dispatch is byte-identical to the prior behavior.
     const taskWithSteers = applyQueuedSteers(task, subagentId, options.steerStore);
 
-    const generated = await agent.generate(taskWithSteers, { maxSteps });
+    const activeRun = currentOperatorModelRun();
+    const generated = await agent.generate(taskWithSteers, { maxSteps,
+      ...(activeRun && { modelSettings: { maxOutputTokens: 8192, ...activeRun.retrySettings() } }),
+      ...(activeRun?.signal && { abortSignal: activeRun.signal }) });
 
     registry.setState(subagentId, "completed", {
       result: generated.text,

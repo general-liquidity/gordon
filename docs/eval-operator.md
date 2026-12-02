@@ -56,6 +56,8 @@ gordon profile show
 
 This reports how the current process resolves `GORDON_TOOL_TIER`. `research` is
 the narrow research-and-evidence profile. `hot` keeps the wider workflow without
-the main agent's cold tier, and `all` is the wide default. This is a static
-profile snapshot, not an inventory of plugins, credentials or discovered tools.
-It does not change the authorization of direct operator commands.
+the main agent's cold tier, and `all` is the wide default. Without a run ID,
+this is a static snapshot. Use `gordon profile show --run ID` to inspect
+the effective recorded catalog and request digest. See
+[Model usage and profiles](./model-usage-operator.md) for run lookup and cache
+comparison. This does not change the authorization of direct operator commands.

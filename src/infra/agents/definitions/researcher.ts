@@ -12,6 +12,7 @@
 
 import { Agent } from "@mastra/core/agent";
 import { TokenLimiterProcessor } from "@mastra/core/processors";
+import { GordonModelEvidenceProcessor } from "../processors/model-evidence.ts";
 import { composeAgentInstructionsWithSlots } from "../context/promptSections.ts";
 import {
   instrumentedQuoteVerifyTools,
@@ -138,6 +139,7 @@ export function getResearcher(): Agent {
       new TokenLimiterProcessor({ limit: 32000 }),
       // Native processors (GORDON_MASTRA_PROCESSORS) append last; empty off.
       ...nativeInputProcessorsForAgent(),
+      new GordonModelEvidenceProcessor("researcher"),
     ],
     outputProcessors: [gordonOutputSanitizer, ...nativeOutputProcessorsForAgent()],
   });

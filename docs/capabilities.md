@@ -122,7 +122,7 @@ Gordon's orchestrator can delegate to a read-only researcher and an execution-on
 - Adversarial critique and citation checking at higher depth
 - Provider failover and prompt-cache controls
 - Loop detection for identical and alternating tool-call cycles
-- Bounded tool-result offload to scratch storage
+- Bounded tool-result offload to scoped local evidence storage
 - Skills loaded on demand for specialized workflows
 - Bounded autonomous mandates with expiry, symbol caps, and stall detection
 - Independent completion verification and per-cycle gap finding

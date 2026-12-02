@@ -1,102 +1,77 @@
-import { createHash } from "node:crypto";
 import type { ProcessLLMRequestArgs, Processor } from "@mastra/core/processors";
-import { persistLargeResult } from "../../context/toolResultStorage.ts";
+import {
+  canCaptureToolEvidence, findToolEvidence, toolEvidenceScope, type EvidenceScope,
+} from "../../context/toolEvidence.ts";
+import { getGordonContext } from "../tools/types.ts";
 
 type Prompt = ProcessLLMRequestArgs["prompt"];
 const MIN_RESULT_BYTES = 2_000;
 const MAX_HISTORICAL_BYTES = 32_000;
 const KEEP_RECENT = 4;
-const ALLOWLIST = new Set([
-  "get_market_data",
-  "compute_indicator",
-  "compute_regime",
-  "get_news",
-  "get_fundamentals",
-]);
 const MARKER = "[GORDON_HISTORICAL_EVIDENCE]";
 
-/** Project history immediately before the provider call, without replacing the stored conversation. */
+/** Project request history only. An older response is never attributed to the current account. */
 export function compactHistoricalResearchResults(
   prompt: Prompt,
-  persist = persistLargeResult,
+  scope?: EvidenceScope,
+  lookup = findToolEvidence,
 ): Prompt {
+  if (!scope) return prompt;
   const activeTurn = prompt.findLastIndex((message) => message.role === "user");
   if (activeTurn < 1) return prompt;
-
   const candidates: {
-    messageIndex: number;
-    partIndex: number;
-    name: string;
-    id: string;
-    body: string;
-    bytes: number;
+    messageIndex: number; partIndex: number; tool: string; callId: string; body: string; bytes: number;
   }[] = [];
   for (const [messageIndex, message] of prompt.entries()) {
     if (messageIndex >= activeTurn) break;
     if (message.role !== "tool") continue;
     for (const [partIndex, part] of message.content.entries()) {
-      if (part.type !== "tool-result" || !ALLOWLIST.has(part.toolName) || !part.toolCallId)
-        continue;
-      if (part.output.type !== "json" && part.output.type !== "text") continue;
-      const body =
-        typeof part.output.value === "string"
-          ? part.output.value
-          : JSON.stringify(part.output.value);
-      if (!body || body.startsWith(MARKER)) continue;
-      // Do not hide existing recovery pointers, nor turn structured failures into plain evidence.
-      if (/(?:scratchFile|_spilledTo|[Ll]arge tool result spilled to disk)/.test(body)) continue;
-      if (
-        part.output.type === "json" &&
-        part.output.value &&
-        typeof part.output.value === "object" &&
-        ("error" in part.output.value ||
-          ("success" in part.output.value && part.output.value.success === false))
-      )
-        continue;
-      const bytes = Buffer.byteLength(body);
-      if (bytes >= MIN_RESULT_BYTES) {
-        candidates.push({
-          messageIndex,
-          partIndex,
-          name: part.toolName,
-          id: part.toolCallId,
-          body,
-          bytes,
-        });
+      if (part.type !== "tool-result" || part.output.type !== "json" || !part.toolCallId ||
+          !canCaptureToolEvidence(part.toolName, part.output.value)) continue;
+      try {
+        const body = JSON.stringify(part.output.value);
+        const bytes = Buffer.byteLength(body, "utf8");
+        if (bytes >= MIN_RESULT_BYTES) {
+          candidates.push({ messageIndex, partIndex, tool: part.toolName, callId: part.toolCallId, body, bytes });
+        }
+      } catch {
+        // A non-serializable part remains unchanged.
       }
     }
   }
   if (candidates.length <= KEEP_RECENT) return prompt;
-
-  let totalBytes = candidates.reduce((sum, item) => sum + item.bytes, 0);
-  const result = [...prompt];
+  let retainedBytes = candidates.reduce((sum, candidate) => sum + candidate.bytes, 0);
+  const projected = [...prompt];
   for (const candidate of candidates.slice(0, -KEEP_RECENT)) {
-    if (totalBytes <= MAX_HISTORICAL_BYTES) break;
-    const message = result[candidate.messageIndex];
+    if (retainedBytes <= MAX_HISTORICAL_BYTES) break;
+    const message = projected[candidate.messageIndex];
     if (message?.role !== "tool") continue;
     const part = message.content[candidate.partIndex];
     if (part?.type !== "tool-result") continue;
-    const digest = createHash("sha256")
-      .update(JSON.stringify([candidate.id, candidate.body]))
-      .digest("hex");
     try {
-      const artifact = persist(candidate.name, digest, candidate.body);
-      const marker = `${MARKER} Historical ${candidate.name} result, not a current observation. Read the redacted snapshot with read_offloaded_result at ${artifact.filePath}.`;
+      const evidence = lookup({
+        scope, tool: candidate.tool, callId: candidate.callId, serialized: candidate.body, encoding: "json",
+      });
+      if (!evidence || evidence.scopeId !== scope.scopeId || evidence.toolCallId !== candidate.callId) continue;
+      const marker = MARKER + " Historical redacted copy, not a current observation. " +
+        "Use read_offloaded_result with evidenceId " + evidence.evidenceId + ". " +
+        "Captured at " + new Date(evidence.observedAt).toISOString() + ".";
       const content = [...message.content];
       content[candidate.partIndex] = { ...part, output: { type: "text", value: marker } };
-      result[candidate.messageIndex] = { ...message, content };
-      totalBytes -= candidate.bytes - Buffer.byteLength(marker);
+      projected[candidate.messageIndex] = { ...message, content };
+      retainedBytes -= candidate.bytes - Buffer.byteLength(marker, "utf8");
     } catch {
-      // If the recovery artifact could not be written, preserve the original.
+      // Missing or damaged evidence, including a failed earlier write, leaves
+      // the original result intact. Never shrink it to a fake checkpoint.
     }
   }
-  return result;
+  return projected;
 }
 
 export class GordonHistoryCompactor implements Processor<"gordon-history-compactor"> {
   readonly id = "gordon-history-compactor" as const;
   readonly name = "Gordon historical research result compactor";
-  processLLMRequest({ prompt }: ProcessLLMRequestArgs) {
-    return { prompt: compactHistoricalResearchResults(prompt) };
+  processLLMRequest({ prompt, requestContext }: ProcessLLMRequestArgs) {
+    return { prompt: compactHistoricalResearchResults(prompt, toolEvidenceScope(getGordonContext({ requestContext }))) };
   }
 }

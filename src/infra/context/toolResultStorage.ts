@@ -1,82 +1,45 @@
-/**
- * Disk Spill for Large Tool Results
- *
- * Problem: Gordon tools like backtests, historical candle fetches, full
- * orderbook dumps, or cross-venue scans can return 100KB+ of JSON. Dumping
- * these directly into the agent's context window burns through budget and
- * crashes long sessions.
- *
- * Solution: When a tool result exceeds MAX_TOOL_RESULT_CHARS, write it to
- * ~/.gordon/tool-results/ and replace the in-context content with a compact
- * preview + file path. The agent can read the full result via the
- * read_offloaded_result tool if it actually needs the full payload.
- *
- * Per-turn budget (MAX_TURN_RESULT_CHARS) caps the total across all parallel
- * tool calls — spills the largest results first until the turn fits.
- */
+import {
+  canCaptureToolEvidence, writeToolEvidence, type EvidenceMetadata, type EvidenceScope,
+} from "./toolEvidence.ts";
 
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { GORDON_DIR } from "../storage/paths.ts";
-import { redactString } from "../platform/observability/valueRedaction.ts";
-
-/** Per-result cap: anything larger gets spilled to disk. */
 export const MAX_TOOL_RESULT_CHARS = 50_000;
-
-/** Per-turn cap across all parallel tool results. */
 export const MAX_TURN_RESULT_CHARS = 200_000;
-
-/** Characters retained as in-context preview after spill. */
-export const PREVIEW_CHARS = 2_000;
-
-const RESULTS_DIR = join(GORDON_DIR, "tool-results");
-
-function ensureDir(): void {
-  if (!existsSync(RESULTS_DIR)) {
-    mkdirSync(RESULTS_DIR, { recursive: true });
-  }
-}
+export const PREVIEW_CHARS = 1_200;
 
 export interface PersistedResult {
+  metadata: EvidenceMetadata;
   preview: string;
-  filePath: string;
-  originalSize: number;
 }
 
-/** Write a large tool result to disk; return preview + path. */
 export function persistLargeResult(
   toolName: string,
   toolCallId: string,
-  result: string,
+  serialized: string,
+  scope: EvidenceScope,
 ): PersistedResult {
-  ensureDir();
-  const sanitized = `${toolName}_${toolCallId}`.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const filePath = join(RESULTS_DIR, `${sanitized}.txt`);
-  // Redact credential/PII-shaped values before anything touches disk or the
-  // in-context preview — large tool results (orderbook dumps, broker API
-  // responses, scrape content) can carry credential-shaped strings.
-  const redacted = redactString(result);
-  writeFileSync(filePath, redacted, { encoding: "utf-8", mode: 0o600 });
+  if (Buffer.byteLength(serialized, "utf8") > 4 * 1024 * 1024 ||
+    !canCaptureToolEvidence(toolName, JSON.parse(serialized) as unknown)) {
+    throw new Error("Result does not permit a lossy evidence projection.");
+  }
+  return writeToolEvidence({ tool: toolName, callId: toolCallId, serialized, scope, encoding: "json" });
+}
 
+/** JSON suitable for a model or terminal does not contain a file path or imply live state. */
+export function evidencePointer(result: PersistedResult) {
   return {
-    preview: redacted.slice(0, PREVIEW_CHARS),
-    filePath,
-    originalSize: redacted.length,
+    offloaded: true as const,
+    evidenceId: result.metadata.evidenceId,
+    scopeId: result.metadata.scopeId,
+    digest: result.metadata.digest,
+    observedAt: result.metadata.observedAt,
+    preview: result.preview,
+    status: "historical_redacted_evidence" as const,
+    recoverWith: "read_offloaded_result" as const,
   };
 }
 
-/** Build the in-context replacement content for a spilled result. */
-export function buildPersistedContent(
-  filePath: string,
-  preview: string,
-  originalSizeBytes: number,
-): string {
-  const sizeKB = Math.round(originalSizeBytes / 1024);
-  return (
-    `[Large tool result spilled to disk: ${filePath} (${sizeKB} KB)]\n\n` +
-    `Preview:\n${preview}\n\n` +
-    `Use read_offloaded_result on the path above to load the full result if needed.`
-  );
+export function buildPersistedContent(result: PersistedResult): string {
+  return "[GORDON_TOOL_EVIDENCE] " + JSON.stringify(evidencePointer(result));
 }
 
 export function exceedsSizeCap(content: string): boolean {
@@ -87,74 +50,53 @@ export interface ToolResultEntry {
   toolName: string;
   toolCallId: string;
   content: string;
+  scope?: EvidenceScope;
 }
 
 export interface SpillDecision {
   entry: ToolResultEntry;
   spilled: boolean;
   replacementContent?: string;
-  filePath?: string;
+  evidenceId?: string;
 }
 
-/**
- * Apply per-turn budget: while total exceeds MAX_TURN_RESULT_CHARS, spill the
- * largest result to disk. Returns the full set with spilled entries replaced
- * by their preview+path content.
- */
-export function enforceResultBudget(entries: ToolResultEntry[]): SpillDecision[] {
-  const totalChars = entries.reduce((sum, e) => sum + e.content.length, 0);
-
-  if (totalChars <= MAX_TURN_RESULT_CHARS) {
-    return entries.map((entry) => ({ entry, spilled: false }));
-  }
-
-  // Sort by size (largest first) to choose spill candidates.
-  const indexed = entries.map((entry, index) => ({ entry, index }));
-  const bySize = [...indexed].sort((a, b) => b.entry.content.length - a.entry.content.length);
-
-  let remaining = totalChars;
-  const spillIdx = new Set<number>();
-  for (const { index, entry } of bySize) {
-    if (remaining <= MAX_TURN_RESULT_CHARS) break;
-    spillIdx.add(index);
-    remaining -= entry.content.length;
-    remaining += PREVIEW_CHARS + 500; // replacement approximate size
-  }
-
-  return entries.map((entry, index): SpillDecision => {
-    if (!spillIdx.has(index)) return { entry, spilled: false };
-    const { preview, filePath, originalSize } = persistLargeResult(
-      entry.toolName,
-      entry.toolCallId,
-      entry.content,
-    );
+/** Replacement happens only after a scoped, allowlisted recovery write succeeds. */
+export function trySpillToolResult(entry: ToolResultEntry): SpillDecision {
+  if (!entry.scope || entry.content.length > 4 * 1024 * 1024) return { entry, spilled: false };
+  try {
+    const saved = persistLargeResult(entry.toolName, entry.toolCallId, entry.content, entry.scope);
     return {
       entry,
       spilled: true,
-      replacementContent: buildPersistedContent(filePath, preview, originalSize),
-      filePath,
+      replacementContent: buildPersistedContent(saved),
+      evidenceId: saved.metadata.evidenceId,
     };
-  });
+  } catch {
+    return { entry, spilled: false };
+  }
 }
 
-/**
- * Convenience: apply both per-result and per-turn spills in a single pass.
- * Returns the list of {entry, spilled, replacementContent} decisions.
- */
+/** Apply a soft per-turn target. Protected/unavailable results may exceed it. */
+export function enforceResultBudget(entries: ToolResultEntry[]): SpillDecision[] {
+  return makeSpillDecisions(entries, false);
+}
+
 export function spillOversized(entries: ToolResultEntry[]): SpillDecision[] {
-  // First pass: single-result oversize spill.
-  const afterSingle: ToolResultEntry[] = entries.map((e) => {
-    if (!exceedsSizeCap(e.content)) return e;
-    const { preview, filePath, originalSize } = persistLargeResult(
-      e.toolName,
-      e.toolCallId,
-      e.content,
-    );
-    return {
-      ...e,
-      content: buildPersistedContent(filePath, preview, originalSize),
-    };
-  });
-  // Second pass: per-turn budget.
-  return enforceResultBudget(afterSingle);
+  return makeSpillDecisions(entries, true);
+}
+
+function makeSpillDecisions(entries: ToolResultEntry[], applyIndividualLimit: boolean): SpillDecision[] {
+  let remaining = entries.reduce((sum, entry) => sum + entry.content.length, 0);
+  const outputs: SpillDecision[] = entries.map((entry) => ({ entry, spilled: false }));
+  const sorted = entries.map((entry, index) => ({ entry, index }))
+    .sort((a, b) => b.entry.content.length - a.entry.content.length);
+  for (const { entry, index } of sorted) {
+    if (remaining <= MAX_TURN_RESULT_CHARS && (!applyIndividualLimit || !exceedsSizeCap(entry.content))) break;
+    if (entry.content.length <= PREVIEW_CHARS + 512) break;
+    const decision = trySpillToolResult(entry);
+    if (!decision.spilled || !decision.replacementContent || decision.replacementContent.length >= entry.content.length) continue;
+    outputs[index] = decision;
+    remaining -= entry.content.length - decision.replacementContent.length;
+  }
+  return outputs;
 }

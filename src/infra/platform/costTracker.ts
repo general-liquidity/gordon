@@ -196,6 +196,8 @@ export interface ModelCostEntry {
   cacheWriteTokens: number;
   apiCalls: number;
   totalCostUsd: number;
+  /** Dollar subtotal excludes calls from unpriced routes. */
+  unpricedCalls?: number;
 }
 
 export interface CostSnapshot {
@@ -220,13 +222,14 @@ export interface CostSnapshot {
   cacheReadPercentage: number;
   totalCostUsd: number;
   totalApiCalls: number;
+  unpricedApiCalls?: number;
 }
 
 // ============================================================================
 // Pricing (per 1M tokens)
 // ============================================================================
 
-interface ModelPricing {
+export interface ModelPricing {
   inputPer1M: number;
   outputPer1M: number;
   cacheReadPer1M: number;
@@ -270,20 +273,16 @@ const MODEL_PRICING: Record<string, ModelPricing> = {
   },
 };
 
-const DEFAULT_PRICING: ModelPricing = {
-  inputPer1M: 3.0,
-  outputPer1M: 15.0,
-  cacheReadPer1M: 0.3,
-  cacheWritePer1M: 3.75,
-};
+export const MODEL_PRICE_TABLE = "gordon-bundled-list-prices/1";
 
-function getPricing(modelId: string): ModelPricing {
-  // Try exact match, then prefix match
-  if (MODEL_PRICING[modelId]) return MODEL_PRICING[modelId];
-  for (const [key, pricing] of Object.entries(MODEL_PRICING)) {
-    if (modelId.startsWith(key) || modelId.includes(key)) return pricing;
-  }
-  return DEFAULT_PRICING;
+/** Exact known direct routes only. A gateway carrying the same ID can bill differently. */
+export function knownModelPrice(modelId: string): ModelPricing | undefined {
+  const parts = modelId.split("/");
+  if (parts.length > 2) return undefined;
+  const id = parts.at(-1)!;
+  const direct = id.startsWith("claude-") ? "anthropic" : id.startsWith("gpt-") ? "openai" : undefined;
+  if (!direct || (parts.length === 2 && parts[0] !== direct)) return undefined;
+  return Object.hasOwn(MODEL_PRICING, id) ? MODEL_PRICING[id] : undefined;
 }
 
 function computeCost(
@@ -347,7 +346,7 @@ export class CostTracker {
       this.models.set(modelId, entry);
     }
 
-    const pricing = getPricing(modelId);
+    const pricing = knownModelPrice(modelId);
     const beforeCost = entry.totalCostUsd;
 
     entry.inputTokens += inputTokens;
@@ -356,24 +355,19 @@ export class CostTracker {
     entry.cacheWriteTokens += cacheWrite;
     entry.apiCalls++;
 
-    entry.totalCostUsd = computeCost(
-      pricing,
-      entry.inputTokens,
-      entry.outputTokens,
-      entry.cacheReadTokens,
-      entry.cacheWriteTokens,
-    );
+    if (pricing) entry.totalCostUsd += computeCost(pricing, inputTokens, outputTokens, cacheRead, cacheWrite);
+    else entry.unpricedCalls = (entry.unpricedCalls ?? 0) + 1;
 
     // Budget check — runs after the call, doesn't block this call but flags
     // halts for the next one and emits warnings as thresholds cross.
     const sessionTotal = this.snapshot().totalCostUsd;
     const callCost = entry.totalCostUsd - beforeCost;
-    checkCostBudget(sessionTotal, callCost);
+    if (pricing) checkCostBudget(sessionTotal, callCost);
 
     // Live per-call cost emission — TUIs can render running spend
     // without polling the snapshot. Fire-and-forget; failures here
     // never affect the recording path.
-    void emitEvent("cost:turn_delta", {
+    if (pricing) void emitEvent("cost:turn_delta", {
       modelId,
       displayName: entry.displayName,
       callCostUsd: callCost,
@@ -398,7 +392,8 @@ export class CostTracker {
       totalCacheRead = 0,
       totalCacheWrite = 0;
     let totalCost = 0,
-      totalCalls = 0;
+      totalCalls = 0,
+      unpricedCalls = 0;
 
     for (const [id, entry] of this.models) {
       models[id] = { ...entry };
@@ -408,6 +403,7 @@ export class CostTracker {
       totalCacheWrite += entry.cacheWriteTokens;
       totalCost += entry.totalCostUsd;
       totalCalls += entry.apiCalls;
+      unpricedCalls += entry.unpricedCalls ?? 0;
     }
 
     const grandTotal = totalInput + totalOutput + totalCacheRead + totalCacheWrite;
@@ -426,6 +422,7 @@ export class CostTracker {
       cacheReadPercentage: Number(cacheReadPct.toFixed(4)),
       totalCostUsd: totalCost,
       totalApiCalls: totalCalls,
+      ...(unpricedCalls > 0 && { unpricedApiCalls: unpricedCalls }),
     };
   }
 
@@ -436,7 +433,7 @@ export class CostTracker {
     const snap = this.snapshot();
     const lines: string[] = [];
     lines.push(
-      `Session cost: $${snap.totalCostUsd.toFixed(4)} | ${snap.totalApiCalls} calls | ${Math.round(snap.durationMs / 1000)}s`,
+      `Estimated priced subtotal: $${snap.totalCostUsd.toFixed(4)} | ${snap.totalApiCalls} calls${snap.unpricedApiCalls ? ` (${snap.unpricedApiCalls} unpriced)` : ""} | ${Math.round(snap.durationMs / 1000)}s`,
     );
 
     // Surface cacheRead pressure. When this percentage trends above ~50%, the
@@ -455,7 +452,7 @@ export class CostTracker {
       const pct =
         snap.totalCostUsd > 0 ? Math.round((entry.totalCostUsd / snap.totalCostUsd) * 100) : 0;
       lines.push(
-        `  ${entry.displayName}: $${entry.totalCostUsd.toFixed(4)} (${pct}%) — ${entry.inputTokens.toLocaleString()}in/${entry.outputTokens.toLocaleString()}out`,
+        `  ${entry.displayName}: ${entry.unpricedCalls ? "unpriced" : `$${entry.totalCostUsd.toFixed(4)} (${pct}%)`} — ${entry.inputTokens.toLocaleString()}in/${entry.outputTokens.toLocaleString()}out`,
       );
     }
 
@@ -529,15 +526,18 @@ export function resetCostTracker(): void {
  * workflow phase.
  */
 export function recordPhaseLLMCost(
-  usage: { promptTokens?: number; completionTokens?: number } | undefined,
+  usage: { promptTokens?: number; completionTokens?: number; cacheReadTokens?: number; cacheWriteTokens?: number;
+    meteredByOperatorRun?: boolean } | undefined,
   modelId: string,
 ): void {
-  if (!usage) return;
+  if (!usage || usage.meteredByOperatorRun) return;
   try {
     getCostTracker().record({
       modelId: modelId || "unknown",
-      inputTokens: usage.promptTokens ?? 0,
+      inputTokens: Math.max(0, (usage.promptTokens ?? 0) - (usage.cacheReadTokens ?? 0) - (usage.cacheWriteTokens ?? 0)),
       outputTokens: usage.completionTokens ?? 0,
+      cacheReadTokens: usage.cacheReadTokens,
+      cacheWriteTokens: usage.cacheWriteTokens,
     });
   } catch {
     /* non-critical — cost recording must not break workflow phases */

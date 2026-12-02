@@ -16,6 +16,7 @@ export type RecoveryToolEvidence = {
   tool: string;
   outcome: "completed" | "failed" | "unknown";
   endRecorded: boolean;
+  evidenceId?: string;
 };
 
 export interface RuntimeRecoveryView {
@@ -77,6 +78,8 @@ export function projectRecoveryEvidence(input: {
     // success is local completion evidence, not proof of a fill or remote state.
     calls.set(callId, {
       entryId: entry.id, callId, tool, endRecorded,
+      ...(endRecorded && typeof meta.toolEvidenceId === "string" && /^ev1_[a-f0-9]{64}$/.test(meta.toolEvidenceId)
+        && { evidenceId: meta.toolEvidenceId }),
       outcome: endRecorded && meta.toolSucceeded === true ? "completed"
         : endRecorded && meta.toolSucceeded === false ? "failed" : "unknown",
     });

@@ -23,6 +23,9 @@ import {
 } from "../../runtime/providers/registry.ts";
 import { providerCacheHints } from "./providerCaching.ts";
 import { isCostHalted } from "../../platform/costTracker.ts";
+import { GordonModelEvidenceProcessor } from "../../agents/processors/model-evidence.ts";
+import { currentOperatorModelRun, inOperatorModelRun, OperatorModelRun } from "../../agents/orchestrator/modelRun.ts";
+import { readModelUsage } from "../../agents/orchestrator/modelUsage.ts";
 
 // Default configuration values
 const DEFAULT_PROVIDER: LLMProvider = "anthropic";
@@ -156,6 +159,7 @@ export class LLMClient {
         // call's system text into the next.
         instructions: "You are Gordon, a precise trading assistant.",
         model: spec as never,
+        inputProcessors: [new GordonModelEvidenceProcessor("direct")],
       });
       this.agentCache.set(key, agent);
     }
@@ -170,6 +174,17 @@ export class LLMClient {
     messages: Message[],
     systemBlocks?: Array<{ type: "text"; text: string; cache_control?: { type: "ephemeral" } }>,
   ): Promise<LLMResponse> {
+    if (!currentOperatorModelRun()) {
+      const run = new OperatorModelRun({ kind: "direct", profile: "direct-no-tools" });
+      try {
+        const result = await inOperatorModelRun(run, () => this.generate(config, messages, systemBlocks));
+        run.finish("completed");
+        return result;
+      } catch (error) {
+        run.finish("failed");
+        throw error;
+      }
+    }
     if (isCostHalted()) {
       throw new LLMError(
         "Cost budget halted — LLM dispatch blocked",
@@ -216,30 +231,36 @@ export class LLMClient {
 
     let attempt = 0;
     for (;;) {
+      const activeRun = currentOperatorModelRun();
+      if (activeRun?.signal?.aborted || activeRun?.stopReason || isCostHalted()) {
+        throw new LLMError("Gordon model run halted before dispatch", 402, "cost_halt", config.provider);
+      }
       try {
         const result = await agent.generate([...systemMessage, ...convo] as never, {
-          modelSettings: { temperature, maxOutputTokens: maxTokens },
+          modelSettings: { temperature, maxOutputTokens: maxTokens, ...activeRun?.retrySettings() },
+          ...(activeRun?.signal && { abortSignal: activeRun.signal }),
         });
+        if (activeRun?.stopReason) throw new LLMError("Gordon model run halted before dispatch", 402, "cost_halt", config.provider);
 
-        const usage = (result.usage ?? {}) as {
-          inputTokens?: number;
-          outputTokens?: number;
-          totalTokens?: number;
-        };
-        const promptTokens = usage.inputTokens ?? 0;
-        const completionTokens = usage.outputTokens ?? 0;
+        const usage = readModelUsage(result.usage);
+        const promptTokens = usage.input ?? 0;
+        const completionTokens = usage.output ?? 0;
 
         return {
           content: result.text ?? "",
           usage: {
             promptTokens,
             completionTokens,
-            totalTokens: usage.totalTokens ?? promptTokens + completionTokens,
+            totalTokens: usage.total ?? promptTokens + completionTokens,
+            ...(usage.cacheRead !== null && { cacheReadTokens: usage.cacheRead }),
+            ...(usage.cacheWrite !== null && { cacheWriteTokens: usage.cacheWrite }),
+            ...(activeRun && { meteredByOperatorRun: true }),
           },
           model: specLabel(spec),
           provider: config.provider,
         };
       } catch (error) {
+        if (activeRun?.signal?.aborted || activeRun?.stopReason || isCostHalted()) throw error;
         if (attempt < this.maxRetries) {
           const delay = getBackoffDelay(attempt, this.retryDelayMs);
           attempt += 1;

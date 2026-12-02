@@ -68,7 +68,7 @@ export function formatRuntimeRecovery(runtime: SessionRuntime, accountRef: strin
     lines.push("", "**Recorded tool events**");
     for (const event of view.evidence) {
       const state = event.endRecorded ? `${event.outcome} · terminal record` : "unknown · start recorded, no result";
-      lines.push(`- \`${event.tool}\` · ${state} · call \`${event.callId}\` · transcript entry \`${event.entryId}\``);
+      lines.push(`- \`${event.tool}\` · ${state} · call \`${event.callId}\` · transcript entry \`${event.entryId}\`${event.evidenceId ? ` · evidence \`${event.evidenceId}\`` : ""}`);
     }
   } else {
     lines.push("", "No scoped tool evidence is available. That does not establish that no action occurred.");

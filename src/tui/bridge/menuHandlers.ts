@@ -48,6 +48,8 @@ import {
   compactRuntimeTranscript, formatRuntimePlanReview, formatRuntimeRecovery,
 } from "../../app/commands/runtime.ts";
 import { planReviewRefusal } from "../../app/presenters/PlanApprovalPresenter.ts";
+import { formatSessionTimeline } from "../../app/presenters/SessionTimelinePresenter.ts";
+import { applyTuiModelSelection } from "./modelSelection.ts";
 import { getRuntimeApprovalShortId } from "../../app/runtime/runtimeApprovalId.ts";
 import type { Message } from "../components/messages/MessageBubble.tsx";
 import type { StateUpdater } from "./runtime.js";
@@ -356,6 +358,17 @@ export async function handleRuntimeMenuCommand(
     case "recovery":
       addMessage(setState, "system", formatRuntimeRecovery(runtime, recoveryAccountRef, args));
       return true;
+    case "session-events": {
+      const parts = args.trim().split(/\s+/).filter(Boolean);
+      const offline = parts[0] === "offline";
+      const cursor = parts[offline ? 1 : 0];
+      if (parts.length > (offline ? 2 : 1)) {
+        addMessage(setState, "system", "Usage: /session-events [offline] [cursor]");
+        return true;
+      }
+      addMessage(setState, "system", formatSessionTimeline(runtime.readSessionEvents(recoveryAccountRef, cursor, offline)));
+      return true;
+    }
     case "approval-review":
       addMessage(setState, "system", formatRuntimePlanReview(runtime, args), "approval");
       return true;
@@ -838,6 +851,7 @@ export async function handleSystemMenuCommand(
   args: string,
   setState: StateUpdater,
   runtime: SessionRuntime,
+  recoveryAccountRef?: string,
 ): Promise<boolean> {
   switch (target) {
     case "help": {
@@ -893,8 +907,8 @@ export async function handleSystemMenuCommand(
     }
     case "model": {
       const config = await loadConfig();
-      const currentProvider = config.modelConfig?.provider ?? "openai";
-      const currentModel = config.modelConfig?.model ?? "default";
+      const currentProvider = config.modelConfig?.provider ?? "not pinned";
+      const currentModel = config.modelConfig?.model ?? "default unresolved";
 
       // No args → App.tsx intercepts and opens interactive ModelPicker
       if (!args || args.trim() === "") {
@@ -910,21 +924,13 @@ export async function handleSystemMenuCommand(
       const { resolveAlias } = await import("../../app/models/modelAliases.ts");
       const aliasResult = resolveAlias(args.trim());
       if (aliasResult) {
-        const updated = {
-          ...config,
-          modelConfig: {
-            ...config.modelConfig,
-            provider: aliasResult.provider as typeof currentProvider,
-            model: aliasResult.model,
-          },
-        };
-        await saveConfig(updated);
+        const receipt = await applyTuiModelSelection({ provider: aliasResult.provider, model: aliasResult.model }, runtime, recoveryAccountRef);
         addMessage(
           setState,
           "gordon",
           `\u2713 Switched to ${aliasResult.displayName}\n` +
             `  Provider: ${currentProvider} \u2192 ${aliasResult.provider}\n` +
-            `  Model: ${currentModel} \u2192 ${aliasResult.model}`,
+            `  Model: ${currentModel} \u2192 ${aliasResult.model}\n${receipt}`,
         );
         return true;
       }
@@ -949,15 +955,7 @@ export async function handleSystemMenuCommand(
         return true;
       }
 
-      const updated = {
-        ...config,
-        modelConfig: {
-          ...config.modelConfig,
-          provider: newProvider as typeof currentProvider,
-          model: newModel,
-        },
-      };
-      await saveConfig(updated);
+      const receipt = await applyTuiModelSelection({ provider: newProvider, model: newModel }, runtime, recoveryAccountRef);
 
       const displayModel = newModel ?? `${newProvider} default`;
       addMessage(
@@ -965,7 +963,7 @@ export async function handleSystemMenuCommand(
         "gordon",
         `\u2713 Model updated:\n` +
           `  Provider: ${currentProvider} \u2192 ${newProvider}\n` +
-          `  Model: ${currentModel} \u2192 ${displayModel}`,
+          `  Model: ${currentModel} \u2192 ${displayModel}\n${receipt}`,
       );
       return true;
     }

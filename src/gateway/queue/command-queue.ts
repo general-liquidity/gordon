@@ -115,9 +115,9 @@ export class CommandQueueManager {
         });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        markQueueCommandFailed(entry.id, message, this.options.retryBackoffMs);
+        const state = markQueueCommandFailed(entry.id, message, this.options.retryBackoffMs);
         safeAppendAudit({
-          eventType: "command.retry",
+          eventType: state === "pending" ? "command.retry" : "command.failed",
           actor: "queue",
           correlationId: entry.correlationId,
           payload: {

@@ -282,6 +282,7 @@ export class GatewayRuntime {
         sessionId: envelope.meta.sessionId,
         threadId: payload.threadId,
         resourceId: payload.resourceId,
+        commandRequestId: envelope.meta.requestId,
       });
     });
 
@@ -291,7 +292,7 @@ export class GatewayRuntime {
       }
     ).registerHandler("chat.structured_message", async (envelope: unknown) => {
       const env = envelope as {
-        meta: { sessionId: string };
+        meta: { sessionId: string; requestId: string };
         command: {
           payload: {
             text: string;
@@ -314,6 +315,7 @@ export class GatewayRuntime {
           sessionId: env.meta.sessionId,
           threadId: payload.threadId,
           resourceId: payload.resourceId,
+          commandRequestId: env.meta.requestId,
         },
       );
     });
@@ -903,22 +905,24 @@ export class GatewayRuntime {
       );
     }
 
-    if (options.processImmediately !== false) {
-      await this.queue.drainSession(envelope.meta.sessionId, 32);
-    }
-
-    // Note: idempotency records the "accepted" ack, not the handler result.
-    // The queue may still fail during processing. This is acceptable for
-    // fire-and-forget daemon commands; critical commands should check results separately.
+    // Acknowledge queue admission before a handler can run. This object stays
+    // an admission receipt even if the caller also asks us to drain the queue.
     const result = {
       accepted: true,
+      state: "accepted" as const,
+      terminal: false,
       queueId: queued.queueId,
       commandType: envelope.command.type,
+      sessionId: envelope.meta.sessionId,
+      requestId: envelope.meta.requestId,
     };
     completeIdempotencyKey({
       idempotencyKey: envelope.meta.idempotencyKey,
       response: result,
     });
+    if (options.processImmediately !== false) {
+      await this.queue.drainSession(envelope.meta.sessionId, 32);
+    }
 
     return {
       ok: true,

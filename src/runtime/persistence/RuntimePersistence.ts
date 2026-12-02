@@ -9,6 +9,7 @@ import type { RuntimeTranscriptEntry } from "../contracts/types.ts";
 import type { HandoffArtifact, WorkerScratchpadEntry } from "../workers/HandoffArtifact.ts";
 import { projectRecoveryEvidence, type RecoveryScope, type RuntimeRecoveryView } from "../session/RuntimeRecovery.ts";
 import type { RuntimeStreamState } from "../state/StreamState.ts";
+import { appendSessionEvent, initSessionEventLedger, replaySessionEvents, type SessionEventInput, type SessionReplay } from "../session/SessionEvents.ts";
 
 interface PersistedHistoryRow {
   runtime_id: string;
@@ -56,6 +57,15 @@ export class RuntimePersistence {
     this.dbPath = options.dbPath ?? join(this.baseDir, "runtime-state.sqlite");
     this.db = new Database(this.dbPath);
     this.initSchema();
+    initSessionEventLedger(this.db);
+  }
+
+  recordSessionEvent(scope: string, event: SessionEventInput): string | null {
+    return appendSessionEvent(this.db, scope, event);
+  }
+
+  readSessionEvents(scope: string, after?: string, limit?: number): SessionReplay {
+    return replaySessionEvents(this.db, scope, after, limit);
   }
 
   load(runtimeId: string): RuntimePersistenceSnapshot | null {

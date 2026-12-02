@@ -1,19 +1,40 @@
-import { expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it } from "bun:test";
 import { Agent } from "@mastra/core/agent";
+import { RequestContext } from "@mastra/core/request-context";
+import { mkdtempSync, rmSync, rmdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ProcessLLMRequestArgs } from "@mastra/core/processors";
 import { MockLanguageModelV3 } from "ai/test";
 import type { ModelMessage } from "ai";
 import { compactHistoricalResearchResults, GordonHistoryCompactor } from "./history-compaction.ts";
 import { persistLargeResult } from "../../context/toolResultStorage.ts";
-import { readOffloadedResult } from "../tools/runtime/offloadedResult.ts";
+import { toolEvidenceScope, type EvidenceScope } from "../../context/toolEvidence.ts";
+import { setDatabasePathForTesting } from "../../storage/database.ts";
 
 type Prompt = ProcessLLMRequestArgs["prompt"];
-const body = "Historical public candle fixture; ".repeat(290);
+const body = { dataType: "candles", cacheSource: "cache", data: "Historical public candle fixture; ".repeat(290) };
+const contextShape = { exchange: null, broker: null, threadId: "historical-thread", userId: "historical-operator" };
+const scope = toolEvidenceScope(contextShape)!;
+let dir: string;
+let database: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "gordon-history-evidence-"));
+  database = join(dir, "gordon.db");
+  setDatabasePathForTesting(database);
+});
+afterEach(() => {
+  setDatabasePathForTesting(null);
+  for (const path of [database, database + "-wal", database + "-shm"]) {
+    try { rmSync(path, { force: true }); } catch { /* Windows fixture handle. */ }
+  }
+  try { rmdirSync(dir); } catch { /* Only fixture files may remain. */ }
+});
 
 function fixture(): Prompt {
   const toolResult = (toolName: string, toolCallId: string): Prompt[number] => ({
     role: "tool",
-    content: [{ type: "tool-result", toolName, toolCallId, output: { type: "text", value: body } }],
+    content: [{ type: "tool-result", toolName, toolCallId, output: { type: "json", value: body } }],
   });
   return [
     { role: "user", content: [{ type: "text", text: "Read price history" }] },
@@ -24,31 +45,32 @@ function fixture(): Prompt {
   ];
 }
 
-it("shortens serialized history while preserving recent data, result IDs, and recovery artifacts", () => {
+function capture(id: string, capturedScope: EvidenceScope = scope) {
+  return persistLargeResult("get_market_data", id, JSON.stringify(body), capturedScope).metadata.evidenceId;
+}
+
+it("shortens serialized history using only earlier captures in that exact scope", () => {
   const archived = JSON.stringify(fixture());
   const original = JSON.parse(archived) as Prompt;
-  const paths: string[] = [];
-  const compacted = compactHistoricalResearchResults(original, (tool, id, result) => {
-    const saved = persistLargeResult(tool, id, result);
-    paths.push(saved.filePath);
-    return saved;
-  });
+  const handles = Array.from({ length: 8 }, (_, index) => capture("old-" + index));
+  const compacted = compactHistoricalResearchResults(original, scope);
   expect(JSON.stringify(compacted).length).toBeLessThan(archived.length);
   expect(JSON.stringify(original)).toBe(archived);
   expect(compacted[1]).toMatchObject({
-    content: [{ toolCallId: "old-0", output: { value: expect.stringContaining(paths[0]!) } }],
+    content: [{ toolCallId: "old-0", output: { value: expect.stringContaining(handles[0]!) } }],
   });
   // The checkpoint is a read projection, not a rewrite of the archived evidence.
-  expect(readOffloadedResult({ path: paths[0]! }).content).toBe(body);
   expect(compacted.slice(5)).toEqual(original.slice(5));
+  expect(compactHistoricalResearchResults(original, { scopeId: "3".repeat(64) })).toEqual(original);
 });
 
 it("does not promise recovery or shrink an entry whose witness could not be saved", () => {
   const original = fixture();
-  const projected = compactHistoricalResearchResults(original, () => {
+  const projected = compactHistoricalResearchResults(original, scope, () => {
     throw new Error("fixture IO error");
   });
   expect(projected).toEqual(original);
+  expect(compactHistoricalResearchResults(original, scope)).toEqual(original);
 });
 
 it("actually compacts the historical payload in the next provider request", async () => {
@@ -73,11 +95,12 @@ it("actually compacts the historical payload in the next provider request", asyn
             type: "tool-result",
             toolName: "get_market_data",
             toolCallId: `probe-${i}`,
-            output: { type: "text", value: body },
+            output: { type: "json", value: body },
           },
         ],
       },
     );
+    capture("probe-" + i);
   }
   history.push({ role: "user", content: "Summarize the retained evidence" });
   const serializedBefore = JSON.stringify(history);
@@ -104,7 +127,10 @@ it("actually compacts the historical payload in the next provider request", asyn
     model,
     inputProcessors: [new GordonHistoryCompactor()],
   });
-  const result = await agent.generate(JSON.parse(serializedBefore) as ModelMessage[]);
+  const requestContext = new RequestContext();
+  requestContext.set("userId", contextShape.userId);
+  requestContext.set("threadId", contextShape.threadId);
+  const result = await agent.generate(JSON.parse(serializedBefore) as ModelMessage[], { requestContext });
   expect(result.text).toBe("Summary complete");
   const request = model.doGenerateCalls[0]?.prompt;
   expect(JSON.stringify(request)).toContain("[GORDON_HISTORICAL_EVIDENCE]");

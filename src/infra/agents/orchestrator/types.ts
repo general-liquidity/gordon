@@ -7,6 +7,7 @@
 import type { SummarizationResult, SummarizerConfig } from "../../domain/memory/index.ts";
 import type { Message } from "../../ai/llm/types.ts";
 import type { ToolsetsInput } from "@mastra/core/agent";
+import type { ModelRunCaptureEvidence } from "./modelRun.ts";
 
 // ============================================================================
 // Stream Event Types
@@ -29,6 +30,7 @@ export interface StreamEvent {
   content?: string;
   toolName?: string;
   toolCallId?: string;
+  toolEvidenceId?: string;
   /** Observed before result summarization or offload. */
   toolSucceeded?: boolean;
   toolArgs?: Record<string, unknown>;
@@ -38,6 +40,8 @@ export interface StreamEvent {
   error?: string;
   /** Strict eval capture accepts only a rich stream with an original response. */
   evalEvidence?: "observed" | "fallback";
+  /** Content-free link to observed request profiles, including completed or refused attempts. */
+  modelEvidence?: ModelRunCaptureEvidence;
   usage?: {
     metered?: boolean;
     promptTokens: number;

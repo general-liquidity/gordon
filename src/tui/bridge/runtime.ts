@@ -79,6 +79,10 @@ let activeStreamController: AbortController | null = null;
  */
 const tuiContextResolver = new GatewayContextResolver();
 
+export function getTuiSessionAccountRef(): string | undefined {
+  return tuiContextResolver.peekRecoveryAccountRef();
+}
+
 // Register this resolver's invalidator so refreshRuntimeCredentials (which
 // lives in infra/runtime to avoid a TUI ↔ app circular import) can fire it.
 registerContextInvalidator(invalidateTuiContext);
@@ -503,11 +507,11 @@ async function handleMenuCommand(
   if (await handleThreadMenuCommand(resolved, args, setState, runtime)) return;
   if (await handleRuntimeMenuCommand(
     resolved, args, setState, runtime,
-    resolved === "recovery" ? tuiContextResolver.peekRecoveryAccountRef() : undefined,
+    resolved === "recovery" || resolved === "session-events" ? getTuiSessionAccountRef() : undefined,
   )) return;
   if (handleWorkspaceMenuCommand(resolved, args, setState)) return;
   if (handleUIMenuCommand(resolved, args, setState)) return;
-  if (await handleSystemMenuCommand(resolved, args, setState, runtime)) return;
+  if (await handleSystemMenuCommand(resolved, args, setState, runtime, resolved === "model" ? getTuiSessionAccountRef() : undefined)) return;
   if (await handleAutonomousMenuCommand(resolved, args, setState, runtime, command, streamResponse))
     return;
   if (await handleGoalMenuCommand(resolved, args, setState)) return;

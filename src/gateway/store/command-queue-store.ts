@@ -1,5 +1,6 @@
 import { executeWithLogging, getDatabase } from "../../infra/storage/database.ts";
 import type { GatewayCommandEnvelope } from "../protocol/commands.ts";
+import type { Database } from "bun:sqlite";
 
 export type QueueStatus = "pending" | "running" | "completed" | "failed";
 
@@ -155,21 +156,24 @@ export function markQueueCommandCompleted(id: number): void {
   );
 }
 
-export function markQueueCommandFailed(id: number, error: string, retryDelayMs: number = 0): void {
+export function markQueueCommandFailed(id: number, error: string, retryDelayMs: number = 0): "failed" | "pending" {
   const db = getDatabase();
   const now = new Date();
   const nextAvailable = new Date(now.getTime() + retryDelayMs).toISOString();
 
   const row = executeWithLogging(
     () =>
-      db.query("SELECT attempts, maxAttempts FROM gateway_command_queue WHERE id = ?").get(id) as {
+      db.query("SELECT attempts, maxAttempts, commandType FROM gateway_command_queue WHERE id = ?").get(id) as {
         attempts: number;
         maxAttempts: number;
+        commandType: string;
       } | null,
     "SELECT gateway_command_queue retry-state",
   );
 
-  const terminal = row ? row.attempts >= row.maxAttempts : true;
+  // An exception is not evidence that dispatch failed before effects. Apply
+  // the existing conservative crash-retry classification to this path too.
+  const terminal = !row || row.attempts >= row.maxAttempts || !CRASH_RETRY_SAFE_COMMANDS.has(row.commandType);
 
   executeWithLogging(
     () =>
@@ -189,6 +193,22 @@ export function markQueueCommandFailed(id: number, error: string, retryDelayMs: 
         ),
     "UPDATE gateway_command_queue failed",
   );
+  return terminal ? "failed" : "pending";
+}
+
+export function readQueueCommandStatus(db: Database, sessionId: string, queueId: number, requestId: string) {
+  const row = db.query(`SELECT commandType, status, attempts, createdAt, startedAt, finishedAt
+    FROM gateway_command_queue WHERE sessionId = ?1 AND id = ?2
+      AND json_extract(CASE WHEN json_valid(payloadJson) THEN payloadJson END, '$.meta.requestId') = ?3`)
+    .get(sessionId, queueId, requestId) as Pick<RawQueueRow, "commandType" | "status" | "attempts" | "createdAt" | "startedAt" | "finishedAt"> | null;
+  if (!row) return null;
+  return {
+    sessionId, queueId, requestId, commandType: row.commandType,
+    state: row.status === "pending" ? row.attempts === 0 ? "accepted" : "waiting_to_retry" : row.status,
+    terminal: row.status === "completed" || row.status === "failed",
+    attempts: row.attempts, acceptedAt: row.createdAt, startedAt: row.startedAt, finishedAt: row.finishedAt,
+    terminalMeaning: row.status === "completed" ? "handler_returned" : row.status === "failed" ? "queue_failed_external_effect_unknown" : null,
+  };
 }
 
 /**

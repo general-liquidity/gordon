@@ -5,6 +5,7 @@
 
 import { Agent } from "@mastra/core/agent";
 import { TokenLimiterProcessor } from "@mastra/core/processors";
+import { GordonModelEvidenceProcessor } from "../processors/model-evidence.ts";
 import { composeAgentInstructionsWithSlots } from "../context/promptSections.ts";
 import { getRoutingToolsForAgent } from "../../runtime/routing/manager.ts";
 import {
@@ -194,6 +195,7 @@ export function getExecutor(): Agent {
       gordonInputGuard,
       new TokenLimiterProcessor({ limit: 32000 }),
       ...nativeInputProcessorsForAgent(),
+      new GordonModelEvidenceProcessor("executor"),
     ],
     outputProcessors: [gordonOutputSanitizer, ...nativeOutputProcessorsForAgent()],
   });

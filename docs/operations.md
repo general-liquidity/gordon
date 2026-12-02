@@ -172,7 +172,7 @@ permissions on direct operator commands or enable access to a data source.
 `hot` keeps the wider standard workflow and omits specialist integrations,
 while `all` is the default.
 
-The narrower profiles keep `read_offloaded_result` so old evidence references
+The narrower profiles keep `read_offloaded_result` so scoped evidence references
 remain usable. Gordon compresses oversized historical research results in the
 provider request and keeps a redacted recovery artifact. It keeps recent
 results and execution records intact. Resuming a turn restores progress, not

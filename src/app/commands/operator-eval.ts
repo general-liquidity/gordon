@@ -12,6 +12,7 @@ import {
 import { describeGordonToolProfile } from "../../infra/agents/profiles/toolProfile.ts";
 import {
   CaptureValidationError,
+  incompleteCaptureSchema,
   parseCapturePreflight,
   parseCapturedCohort,
 } from "../../infra/domain/evals/harness/live/cohortEvidence.ts";
@@ -239,6 +240,12 @@ async function inspectCapture(
     );
   }
   const input = readLocalJson(flags.get("--capture")!, "capture", MAX_CAPTURE_BYTES);
+  const incomplete = incompleteCaptureSchema.safeParse(input);
+  if (incomplete.success) {
+    const { runId, source, variant, planned, stoppedAt, retained } = incomplete.data;
+    return { kind: "eval_capture_incomplete", runId, source, variant, planned, retained: retained.length,
+      stoppedAt, scoreable: false, structuralReceiptsVerified: false, comparisonPerformed: false, modelCalls: 0 };
+  }
   let cohort: ReturnType<typeof parseCapturedCohort>;
   try {
     cohort = parseCapturedCohort(input, scenarios);
@@ -310,6 +317,12 @@ async function inspectCapture(
     repeats: cohort.repeats,
     attempts: cohort.trials.length,
     meteredAttempts: cohort.trials.filter(({ answer }) => answer.tokens !== undefined).length,
+    modelRequestEvidence: {
+      version: cohort.environment.harness.requestEvidenceVersion ?? null,
+      buildDigest: cohort.environment.harness.buildDigest ?? null,
+      recorded: cohort.trials.filter(({ answer }) => answer.modelRequests !== undefined).length,
+      wireObserved: cohort.trials.filter(({ answer }) => answer.modelRequests?.coverage === "provider_metadata").length,
+    },
     pins: cohort.pins,
     contract: { status: contractStatus, sha256: cohort.comparisonDigest ?? null },
     structuralReceiptsVerified: true,

@@ -13,6 +13,10 @@ Gordon is a local-first trading agent for crypto, equities, options, and futures
 | Import local data, inspect evidence, or replay an offline study | [Frozen research](./frozen-research.md) |
 | Prepare an eval comparison contract or inspect a capture or tool profile | [Eval operator commands](./eval-operator.md) |
 | Upgrade existing installations and review embedded dependencies | [Dependency and packaging migration](./dependency-migration.md) |
+| Inspect usage, request fingerprints, budgets, or cache changes | [Model usage and profiles](./model-usage-operator.md) |
+| Retrieve scoped tool evidence without exposing or rereading entire results | [Evidence operator commands](./evidence-operator.md) |
+| Check research recipes, stored schedules, or compact evidence briefs | [Local research recipes](./workflow-operator.md) |
+| Reconnect to session events or park offline research | [Session operator commands](./session-operator.md) |
 | Connect an exchange, broker, model, data source, or editor | [Integrations](./integrations.md) |
 | Run Gordon headlessly, as a daemon, over ACP or MCP, or on a schedule | [Operations](./operations.md) |
 | Configure permissions, risk controls, kill switches, and process hardening | [Security and safety](./security/README.md) |

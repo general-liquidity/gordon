@@ -5,41 +5,31 @@ import {
 import { recordSessionCostUsage } from "../sessionCostLedger.ts";
 import { getCostTracker, type CostTracker } from "../../platform/costTracker.ts";
 import type { GordonContext } from "../types.ts";
+import { readModelUsage, usageTotals } from "./modelUsage.ts";
 
 export interface NormalizedUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
   metered: boolean;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  reasoningTokens?: number;
 }
 
-export async function resolveNormalizedUsage(
-  usage:
-    | { inputTokens?: number; outputTokens?: number; totalTokens?: number }
-    | Promise<{ inputTokens?: number; outputTokens?: number; totalTokens?: number }>
-    | undefined,
-): Promise<NormalizedUsage> {
-  if (!usage) {
-    return {
-      promptTokens: 0,
-      completionTokens: 0,
-      totalTokens: 0,
-      metered: false,
-    };
-  }
-
-  const usageData = await usage;
-  const valid = (value: number | undefined): value is number =>
-    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-  const promptTokens = valid(usageData.inputTokens) ? usageData.inputTokens : 0;
-  const completionTokens = valid(usageData.outputTokens) ? usageData.outputTokens : 0;
+export async function resolveNormalizedUsage(usage: unknown): Promise<NormalizedUsage> {
+  const units = readModelUsage(await usage);
+  const { count, metered } = usageTotals(units);
+  const promptTokens = units.input ?? 0;
+  const completionTokens = units.output ?? 0;
   return {
     promptTokens,
     completionTokens,
-    totalTokens: valid(usageData.totalTokens)
-      ? usageData.totalTokens
-      : promptTokens + completionTokens,
-    metered: valid(usageData.inputTokens) && valid(usageData.outputTokens),
+    totalTokens: count ?? promptTokens + completionTokens,
+    metered,
+    ...(units.cacheRead !== null && { cacheReadTokens: units.cacheRead }),
+    ...(units.cacheWrite !== null && { cacheWriteTokens: units.cacheWrite }),
+    ...(units.reasoning !== null && { reasoningTokens: units.reasoning }),
   };
 }
 
@@ -51,8 +41,10 @@ export function recordMeteredModelCost(
   if (!modelId || !usage.metered) return false;
   (tracker ?? getCostTracker()).record({
     modelId,
-    inputTokens: usage.promptTokens,
+    inputTokens: Math.max(0, usage.promptTokens - (usage.cacheReadTokens ?? 0) - (usage.cacheWriteTokens ?? 0)),
     outputTokens: usage.completionTokens,
+    ...(usage.cacheReadTokens !== undefined && { cacheReadTokens: usage.cacheReadTokens }),
+    ...(usage.cacheWriteTokens !== undefined && { cacheWriteTokens: usage.cacheWriteTokens }),
   });
   return true;
 }

@@ -99,11 +99,12 @@ export function parseFlags(): CLIFlags {
  * - gordon schedule add ...
  * - gordon init
  */
-export type OperatorGroup = "dataset" | "research" | "eval" | "profile";
+export type OperatorGroup = "dataset" | "research" | "eval" | "profile" | "usage" | "evidence" | "workflow" | "session";
 
 export function parseOperatorCommand(): { group: OperatorGroup; args: string[] } | null {
   const [group, ...args] = process.argv.slice(2);
-  return group === "dataset" || group === "research" || group === "eval" || group === "profile"
+  return group === "dataset" || group === "research" || group === "eval" || group === "profile" ||
+    group === "usage" || group === "evidence" || group === "workflow" || group === "session"
     ? { group, args }
     : null;
 }
@@ -215,6 +216,10 @@ USAGE
   gordon research --help   Freeze, verify, replay and report offline studies
   gordon eval --help       Prepare comparison contracts and inspect capture evidence
   gordon profile --help    Inspect Gordon's tool profiles
+  gordon usage --help      List and inspect model-run receipts
+  gordon evidence --help   Inspect scoped tool evidence and run bounded selections
+  gordon workflow --help   Check and explain local research recipes and schedules
+  gordon session --help    Inspect session events and parked research work
 
 FLAGS
   -h, --help       Show help and exit

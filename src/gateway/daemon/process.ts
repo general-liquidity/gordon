@@ -284,7 +284,27 @@ export async function startGatewayDaemonProcess(
             payload: task.payload,
           },
         };
-        await runtime.submitCommand(envelope, { token: authToken, processImmediately: true });
+        const submission = await runtime.submitCommand(envelope, {
+          token: authToken,
+          processImmediately: true,
+        });
+        const reference = {
+          correlationId: envelope.meta.correlationId,
+          sessionId: envelope.meta.sessionId,
+        };
+        if (!submission.ok) {
+          return {
+            ...reference,
+            admission: "rejected" as const,
+            rejectionCode: submission.error?.code,
+          };
+        }
+        return {
+          ...reference,
+          admission: "accepted" as const,
+          queueId:
+            submission.correlationId === reference.correlationId ? submission.queueId : undefined,
+        };
       },
       {
         shouldRun: validationOnly ? (task) => task.taskId === "__health_check" : undefined,

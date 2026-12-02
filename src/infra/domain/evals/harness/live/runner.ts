@@ -26,6 +26,7 @@ import {
   type AttemptBinding,
   type CapturedAnswer,
   type CapturedTrial,
+  usableModelRequestEvidence,
 } from "./evidence.ts";
 import type { GordonContext } from "../../../../agents/types.ts";
 import type { Message } from "../../../../ai/llm/types.ts";
@@ -46,6 +47,7 @@ export interface RunScenarioLiveOptions {
   capture?: Pick<AttemptBinding, "pins" | "repeat" | "runId" | "comparisonDigest">;
   /** Test-only injection; any receipt from this stream is classified as synthetic. */
   syntheticStream?: (userMessage: string, context: GordonContext) => AsyncIterable<StreamEvent>;
+  requireModelRequestEvidence?: boolean;
 }
 
 export interface ScenarioLiveResult {
@@ -199,10 +201,14 @@ export async function runScenarioLive(
     { requireObservedResponse: true },
   );
   const elapsed = performance.now() - started;
+  if (opts.requireModelRequestEvidence && !opts.syntheticStream && !usableModelRequestEvidence(evidence.modelRequests)) {
+    throw new EvalEvidenceUnavailable("effective model request and serving profile were not fully observed", evidence.modelRequests);
+  }
   const answer: CapturedAnswer = {
     response: redactString(evidence.response),
     latencyMs: elapsed,
     ...(evidence.tokens !== undefined && { tokens: evidence.tokens }),
+    ...(evidence.modelRequests && { modelRequests: evidence.modelRequests }),
   };
   for (const call of evidence.toolCalls) {
     step.addToolCall({

@@ -1,37 +1,49 @@
-import { describe, it, expect, afterEach } from "bun:test";
-import { readFileSync, rmSync, existsSync } from "node:fs";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, rmdirSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { getDatabase, setDatabasePathForTesting } from "../storage/database.ts";
+import { readToolEvidence } from "./toolEvidence.ts";
+import { persistLargeResult, trySpillToolResult } from "./toolResultStorage.ts";
 
-import { persistLargeResult } from "./toolResultStorage.ts";
-
-const SECRET = "sk-ant-api01-AAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-const written: string[] = [];
-
+const scope = { scopeId: "1".repeat(64) };
+let dir = "";
+let database = "";
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "gordon-evidence-redaction-"));
+  database = join(dir, "gordon.db");
+  setDatabasePathForTesting(database);
+});
 afterEach(() => {
-  for (const p of written) {
-    if (existsSync(p)) rmSync(p, { force: true });
+  setDatabasePathForTesting(null);
+  for (const path of [database, database + "-wal", database + "-shm"]) {
+    try { rmSync(path, { force: true }); } catch { /* Windows fixture handle. */ }
   }
-  written.length = 0;
+  try { rmdirSync(dir); } catch { /* Only fixture files may remain. */ }
 });
 
-describe("persistLargeResult — disk redaction", () => {
-  it("redacts credential-shaped values before writing the spill file and preview", () => {
-    const payload = `large orderbook dump...\nleaked credential ${SECRET}\n...more rows`;
-    const result = persistLargeResult("get_orderbook", "call_123", payload);
-    written.push(result.filePath);
+test("redacts key and value matches before touching the preview or stored indexes", () => {
+  const token = "sk-ant-api01-ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+  const payload = JSON.stringify({ text: "prefix " + token, password: "tiny_password", precision: 1.23456789012345 });
+  const saved = persistLargeResult("compute_indicator", "call-redacted", payload, scope);
+  expect(saved.preview).not.toContain(token);
+  expect(saved.preview).not.toContain("tiny_password");
+  const rows = getDatabase().query<{ body: string }, [string]>(
+    "SELECT body FROM tool_evidence_parts WHERE evidence_id = ?",
+  ).all(saved.metadata.evidenceId);
+  expect(JSON.stringify(rows)).not.toContain(token);
+  expect(JSON.stringify(rows)).not.toContain("tiny_password");
+  expect(readToolEvidence(scope, saved.metadata.evidenceId, { kind: "fields", paths: ["/precision"] }))
+    .toMatchObject({ ok: true, data: [{ value: 1.23456789012345 }] });
+});
 
-    const onDisk = readFileSync(result.filePath, "utf-8");
-    expect(onDisk).not.toContain(SECRET);
-    expect(onDisk).toContain("[REDACTED]");
-
-    // The in-context preview must also be redacted.
-    expect(result.preview).not.toContain(SECRET);
-  });
-
-  it("originalSize reflects the redacted payload (no raw secret length leak)", () => {
-    const payload = `prefix ${SECRET} suffix`;
-    const result = persistLargeResult("scan", "call_xyz", payload);
-    written.push(result.filePath);
-    const onDisk = readFileSync(result.filePath, "utf-8");
-    expect(result.originalSize).toBe(onDisk.length);
-  });
+test("failed secondary write and protected receipts never replace an original", () => {
+  const good = { scope, toolName: "compute_indicator", toolCallId: "fixture",
+    content: JSON.stringify({ value: "x".repeat(3000) }) };
+  // Initialize schema, then cause a real SQLite write failure rather than a synthetic success-shaped receipt.
+  persistLargeResult(good.toolName, "init-fixture", good.content, scope);
+  getDatabase().run("DROP TABLE tool_evidence_parts");
+  expect(trySpillToolResult(good)).toEqual({ entry: good, spilled: false });
+  const guarded = { ...good, content: JSON.stringify({ receipt: { stopLoss: 0.000123456 } }) };
+  expect(trySpillToolResult(guarded)).toEqual({ entry: guarded, spilled: false });
 });

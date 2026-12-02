@@ -234,6 +234,7 @@ import {
   handleApprovalDecision,
   performSessionReset,
   getRuntime,
+  getTuiSessionAccountRef,
   abortActiveTurn,
 } from "./bridge/runtime.js";
 
@@ -2475,30 +2476,19 @@ function AppRuntime() {
         currentProvider={(getState() as any).modelProvider ?? "openai"}
         currentModel={(getState() as any).modelName ?? "default"}
         onSelect={async (provider, model) => {
+          let message: string;
           try {
-            const { loadConfig: lc, saveConfig: sc } = await import(
-              "../infra/storage/config/config.ts"
-            );
-            const cfg = await lc();
-            await sc({
-              ...cfg,
-              modelConfig: { ...cfg.modelConfig, provider: provider as any, model },
-            });
-            // Update env vars so resolveRuntimeModel() picks up the change
-            process.env.GORDON_PROVIDER = provider;
-            if (model) process.env.GORDON_MODEL = model;
-            // Reset agent cache so the agent gets recreated with the new model
-            const { resetAgents } = await import("../infra/agents/agents.ts");
-            resetAgents();
+            const { applyTuiModelSelection } = await import("./bridge/modelSelection.ts");
+            message = await applyTuiModelSelection({ provider, model }, getRuntime(), getTuiSessionAccountRef());
           } catch {
-            /* best-effort */
+            message = "Could not save the selected model. No serving change was confirmed.";
           }
           dispatch({
             type: "ADD_MESSAGE",
             message: {
               id: `model-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               role: "system",
-              content: `Model changed to ${provider}${model ? ` / ${model}` : " (default)"}. Takes effect on next message.`,
+              content: message,
               timestamp: new Date().toISOString(),
             },
           });

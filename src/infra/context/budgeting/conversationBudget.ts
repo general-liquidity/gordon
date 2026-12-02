@@ -11,7 +11,9 @@
  * new ones arrive.
  */
 
-import { persistLargeResult, buildPersistedContent, PREVIEW_CHARS } from "../toolResultStorage.ts";
+import type { GordonContext } from "../../agents/types.ts";
+import { toolEvidenceScope, type EvidenceScope } from "../toolEvidence.ts";
+import { trySpillToolResult } from "../toolResultStorage.ts";
 import { getToolResultBudget } from "../../agents/tools/runtime/rate/concurrency-classification.ts";
 
 // ============================================================================
@@ -48,6 +50,7 @@ export interface TrackedResult {
   spilledToDisk: boolean;
   /** Whether this result has been trimmed in-place. */
   trimmed: boolean;
+  scope?: EvidenceScope;
 }
 
 export interface BudgetStats {
@@ -80,14 +83,13 @@ export class ConversationBudget {
    * Per-family budgets (Claude Code pattern): market data gets 80K,
    * backtests get 100K, analysis 60K, trade execution 20K, etc.
    */
-  add(toolName: string, toolCallId: string, content: string, turn: number): TrackedResult {
+  add(toolName: string, toolCallId: string, content: string, turn: number, context?: GordonContext): TrackedResult {
     // Per-family result budget: trim individual result before tracking
+    const scope = toolEvidenceScope(context);
     const familyBudget = getToolResultBudget(toolName);
-    let trimmedContent = content;
-    if (content.length > familyBudget) {
-      const { preview, filePath, originalSize } = persistLargeResult(toolName, toolCallId, content);
-      trimmedContent = buildPersistedContent(filePath, preview, originalSize);
-    }
+    const trimmedContent = content.length > familyBudget
+      ? trySpillToolResult({ toolName, toolCallId, content, scope }).replacementContent ?? content
+      : content;
 
     const entry: TrackedResult = {
       id: `tr_${this.nextId++}`,
@@ -98,9 +100,13 @@ export class ConversationBudget {
       turn,
       spilledToDisk: trimmedContent !== content,
       trimmed: trimmedContent !== content,
+      scope,
     };
 
     this.results.push(entry);
+    // This is bounded accounting, not the history or the evidence store.
+    // Eviction does not change original transcripts or their read projection.
+    if (this.results.length > 256) this.results.shift();
     this.enforce();
     return entry;
   }
@@ -122,19 +128,11 @@ export class ConversationBudget {
 
       const savedChars = entry.content.length;
 
-      // If large enough, spill to disk first
-      if (entry.content.length > PREVIEW_CHARS * 2 && !entry.spilledToDisk) {
-        const { preview, filePath, originalSize } = persistLargeResult(
-          entry.toolName,
-          entry.toolCallId,
-          entry.content,
-        );
-        entry.content = buildPersistedContent(filePath, preview, originalSize);
-        entry.spilledToDisk = true;
-      } else {
-        // Small result — just replace with marker
-        entry.content = TRIMMED_MARKER;
-      }
+      if (entry.content.length <= 2048) continue;
+      const replacement = trySpillToolResult(entry).replacementContent;
+      if (!replacement || replacement.length >= entry.content.length) continue;
+      entry.content = replacement;
+      entry.spilledToDisk = true;
 
       entry.trimmed = true;
       totalChars -= savedChars - entry.content.length;
@@ -144,8 +142,9 @@ export class ConversationBudget {
   /**
    * Get the current content for a tracked result (may be trimmed).
    */
-  getContent(id: string): string | undefined {
-    return this.results.find((r) => r.id === id)?.content;
+  getContent(id: string, scope?: EvidenceScope): string | undefined {
+    if (!scope) return undefined;
+    return this.results.find((r) => r.id === id && r.scope?.scopeId === scope.scopeId)?.content;
   }
 
   /**

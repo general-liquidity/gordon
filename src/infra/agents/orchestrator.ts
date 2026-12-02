@@ -71,10 +71,10 @@ import {
 } from "./orchestrator/HandoffCoordinator.ts";
 import { createAgentRequestContext } from "./orchestrator/RequestContextFactory.ts";
 import {
-  recordMeteredModelCost,
   recordPromptUsage,
   resolveNormalizedUsage,
 } from "./orchestrator/UsageTracker.ts";
+import { currentOperatorModelRun, inOperatorModelRun, OperatorModelRun } from "./orchestrator/modelRun.ts";
 import { bridgeStreamEvent } from "./streaming/streamBridge.ts";
 import { toMessageStreamChunk, type MessageStreamChunk } from "./orchestrator/StreamCoordinator.ts";
 import {
@@ -88,6 +88,7 @@ import {
 import {
   ensureMCPToolsDiscovered,
   getMCPDiscoveryIntent,
+  getMCPStats,
   areMCPSchemasDiscovered,
   scheduleBackgroundDiscoveryRefresh,
 } from "../ai/mcp/client.ts";
@@ -323,6 +324,7 @@ async function buildGroundedPrompt(
       mcpDiscoveryNote = `Lazy MCP discovery failed for this turn: ${message}. Ignore MCP tools unless the user explicitly retries plugin-related work.`;
     }
   }
+  currentOperatorModelRun()?.observeConnectors(getMCPStats());
 
   registerLifecycleProcessHooks();
   await startLifecycleSession(context, {
@@ -523,6 +525,41 @@ export async function* processMessageStream(
   resourceId?: string,
   options: ProcessMessageStreamOptions = {},
 ): AsyncGenerator<StreamEvent, void> {
+  const run = new OperatorModelRun({ threadId: threadId ?? context.threadId, resourceId: resourceId ?? context.userId,
+    profile: getGordonToolProfile(), kind: "stream", signal: options.signal });
+  const inner = streamInModelRun(userMessage, context, threadId, resourceId, { ...options, signal: run.signal });
+  let outcome: "interrupted" | "completed" | "failed" = "interrupted";
+  try {
+    for (;;) {
+      const step = await inOperatorModelRun(run, () => inner.next());
+      if (step.done) break;
+      const event = step.value;
+      if (event.type === "done" || event.type === "error" || event.type === "cancelled") {
+        const stopped = run.stopReason ?? (run.deadlineReached ? "budget_time" : null);
+        outcome = stopped || event.type === "error" ? "failed" : event.type === "done" ? "completed" : "interrupted";
+        const modelEvidence = run.captureEvidence();
+        if (stopped) {
+          yield { type: "error", error: `Gordon model run halted (${stopped}). Inspect usage with ${run.id}.`, modelEvidence };
+        } else {
+          yield { ...event, modelEvidence };
+        }
+      } else {
+        yield event;
+      }
+    }
+  } catch (error) {
+    outcome = "failed";
+    throw error;
+  } finally {
+    try { await inOperatorModelRun(run, () => inner.return(undefined)); }
+    finally { run.finish(outcome); }
+  }
+}
+
+async function* streamInModelRun(
+  userMessage: string, context: GordonContext, threadId: string | undefined, resourceId: string | undefined,
+  options: ProcessMessageStreamOptions,
+): AsyncGenerator<StreamEvent, void> {
   const startTime = Date.now();
   logger.debug("Starting streaming message processing", { messageLength: userMessage.length });
   const { signal } = options;
@@ -641,11 +678,12 @@ export async function* processMessageStream(
     const streamObj = await awaitWithAbort(
       gordonAgent().stream(groundedMessages, {
         requestContext,
+        ...(signal && { abortSignal: signal }),
         ...(threadId && effectiveResourceId
           ? { memory: { thread: threadId, resource: effectiveResourceId } }
           : {}),
         maxSteps: 20,
-        modelSettings: { maxOutputTokens: MAX_OUTPUT_TOKENS_STREAM },
+        modelSettings: { maxOutputTokens: MAX_OUTPUT_TOKENS_STREAM, ...currentOperatorModelRun()?.retrySettings() },
         ...(options.toolsets && !researchOnly ? { toolsets: options.toolsets } : {}),
         ...(Object.keys(extendedThinkingOpts).length > 0
           ? { providerOptions: extendedThinkingOpts }
@@ -790,13 +828,6 @@ export async function* processMessageStream(
     await throwIfStreamAborted(signal);
     const usage = await resolveNormalizedUsage(streamObj.usage);
     recordPromptUsage(context, threadId, usage);
-
-    // Wire: per-model cost tracking
-    try {
-      recordMeteredModelCost(context.config?.modelConfig?.model ?? process.env.GORDON_MODEL, usage);
-    } catch {
-      /* non-critical */
-    }
 
     await emitEvent("agent:stream_completed", { responseLength: state.fullText.length });
     recordRequest(Date.now() - startTime, true);
@@ -959,6 +990,7 @@ async function* processFullStreamChunk(
           chunk.payload?.result,
           state,
           context,
+          chunk.payload?.toolCallId,
         )),
         toolCallId: chunk.payload?.toolCallId,
       };
@@ -1135,6 +1167,7 @@ async function* processAgentExecutionEvent(
         innerPayload?.payload?.result,
         state,
         context,
+        innerPayload?.payload?.toolCallId,
       )),
       toolCallId: innerPayload?.payload?.toolCallId,
     };
@@ -1144,6 +1177,24 @@ async function* processAgentExecutionEvent(
 // ============================================================================
 // Structured Output Processing
 // ============================================================================
+
+async function trackNonStreamingRun<T>(
+  kind: string, context: GordonContext, threadId: string | undefined, resourceId: string | undefined,
+  action: () => Promise<T>,
+): Promise<T> {
+  const run = new OperatorModelRun({ kind, threadId: threadId ?? context.threadId,
+    resourceId: resourceId ?? context.userId, profile: getGordonToolProfile() });
+  try {
+    const result = await inOperatorModelRun(run, action);
+    const stopped = run.stopReason ?? (run.deadlineReached ? "budget_time" : null);
+    if (stopped) throw new Error(`Gordon model run halted (${stopped}). Inspect usage with ${run.id}.`);
+    run.finish("completed");
+    return result;
+  } catch (error) {
+    run.finish("failed");
+    throw error;
+  }
+}
 
 /**
  * Process a message and return typed structured output via Mastra's structuredOutput API.
@@ -1158,6 +1209,9 @@ export async function processStructuredMessage<T extends Record<string, unknown>
   data: T;
   usage: { promptTokens: number; completionTokens: number; totalTokens: number };
 }> {
+  const activeRun = currentOperatorModelRun();
+  if (!activeRun) return trackNonStreamingRun("structured", context, threadId, resourceId,
+    () => processStructuredMessage(userMessage, schema, context, threadId, resourceId));
   const startTime = Date.now();
   logger.debug("Processing structured message", { messageLength: userMessage.length });
 
@@ -1170,11 +1224,12 @@ export async function processStructuredMessage<T extends Record<string, unknown>
     const groundedPrompt = await buildGroundedPrompt(userMessage, context, requestContext);
     const result = await gordonAgent().generate(groundedPrompt.messages, {
       requestContext,
+      ...(activeRun.signal && { abortSignal: activeRun.signal }),
       ...(threadId && effectiveResourceId
         ? { memory: { thread: threadId, resource: effectiveResourceId } }
         : {}),
       maxSteps: 20,
-      modelSettings: { maxOutputTokens: MAX_OUTPUT_TOKENS_GENERATE },
+      modelSettings: { maxOutputTokens: MAX_OUTPUT_TOKENS_GENERATE, ...activeRun.retrySettings() },
       structuredOutput: { schema },
       ...groundedPrompt.requestOptions,
       ...(tracingOptions && { tracingOptions }),
@@ -1231,6 +1286,9 @@ export async function processMessage(
   response: string;
   usage: { promptTokens: number; completionTokens: number; totalTokens: number };
 }> {
+  const activeRun = currentOperatorModelRun();
+  if (!activeRun) return trackNonStreamingRun("generate", context, threadId, resourceId,
+    () => processMessage(userMessage, context, threadId, resourceId));
   const startTime = Date.now();
   logger.debug("Processing message with Mastra", { messageLength: userMessage.length });
   const requestContext = createRequestContext(context);
@@ -1243,11 +1301,12 @@ export async function processMessage(
 
     const result = await gordonAgent().generate(groundedPrompt.messages, {
       requestContext,
+      ...(activeRun.signal && { abortSignal: activeRun.signal }),
       ...(threadId && effectiveResourceId
         ? { memory: { thread: threadId, resource: effectiveResourceId } }
         : {}),
       maxSteps: 20,
-      modelSettings: { maxOutputTokens: MAX_OUTPUT_TOKENS_GENERATE },
+      modelSettings: { maxOutputTokens: MAX_OUTPUT_TOKENS_GENERATE, ...activeRun.retrySettings() },
       ...groundedPrompt.requestOptions,
       ...(tracingOptions && { tracingOptions }),
     });
@@ -1299,6 +1358,9 @@ export async function processSimpleMessage(
   userMessage: string,
   context: GordonContext,
 ): Promise<string> {
+  const activeRun = currentOperatorModelRun();
+  if (!activeRun) return trackNonStreamingRun("simple", context, context.threadId, context.userId,
+    () => processSimpleMessage(userMessage, context));
   const startTime = Date.now();
 
   try {
@@ -1326,8 +1388,9 @@ export async function processSimpleMessage(
 
     const result = await gordonAgent().generate(groundedPrompt.messages, {
       requestContext,
+      ...(activeRun.signal && { abortSignal: activeRun.signal }),
       maxSteps: 5,
-      modelSettings: { maxOutputTokens: MAX_OUTPUT_TOKENS_GENERATE },
+      modelSettings: { maxOutputTokens: MAX_OUTPUT_TOKENS_GENERATE, ...activeRun.retrySettings() },
       ...groundedPrompt.requestOptions,
       ...(tracingOptions && { tracingOptions }),
     });

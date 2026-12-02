@@ -394,6 +394,7 @@ export async function processToolResult(
   toolResult: unknown,
   state: StreamProcessingState,
   context: GordonContext,
+  toolCallId?: string,
 ): Promise<StreamEvent> {
   if (isPlanningArtifactTool(toolName)) {
     registerPlanningArtifactFromResult(context, toolName ?? "tool", toolResult);
@@ -403,6 +404,7 @@ export async function processToolResult(
     context,
     toolName ?? "tool",
     toolResult,
+    toolCallId,
   );
 
   // Wire: track tool result in conversation-wide budget
@@ -412,7 +414,7 @@ export async function processToolResult(
       typeof optimizedToolResult.result === "string"
         ? optimizedToolResult.result
         : JSON.stringify(optimizedToolResult.result);
-    getConversationBudget().add(toolName ?? "unknown", `tc_${Date.now()}`, resultStr, 0);
+    if (toolCallId) getConversationBudget().add(toolName ?? "unknown", toolCallId, resultStr, 0, context);
   } catch {
     /* non-critical */
   }
@@ -423,7 +425,7 @@ export async function processToolResult(
     toolName,
     payload: {
       optimized: optimizedToolResult.offloaded,
-      scratchFile: optimizedToolResult.scratchFile,
+      ...(optimizedToolResult.evidenceId && { evidenceId: optimizedToolResult.evidenceId }),
     },
   });
 
@@ -440,6 +442,7 @@ export async function processToolResult(
     type: "tool_call_end",
     toolName,
     toolSucceeded: observedToolSuccess(toolResult),
+    toolEvidenceId: optimizedToolResult.evidenceId,
     toolResult: optimizedToolResult.result,
     agentName: state.currentAgent,
   };

@@ -13,8 +13,14 @@ async function helpFor(group: OperatorGroup): Promise<readonly string[]> {
     const { researchHelp } = await import("./operator-research.ts");
     return researchHelp.map((line) => `gordon research ${line}`);
   }
-  const { operatorEvalHelp } = await import("./operator-eval.ts");
-  return operatorEvalHelp[group];
+  if (group === "profile" || group === "usage") {
+    const { profileHelp, usageHelp } = await import("./operator-usage.ts");
+    return group === "profile" ? profileHelp : usageHelp;
+  }
+  if (group === "evidence") return (await import("./operator-evidence.ts")).evidenceHelp;
+  if (group === "workflow") return (await import("./operator-workflow.ts")).workflowHelp;
+  if (group === "session") return (await import("./operator-session.ts")).sessionHelp;
+  return (await import("./operator-eval.ts")).operatorEvalHelp.eval;
 }
 
 function calendarPin() {
@@ -98,7 +104,12 @@ export async function runOperatorCommand(group: OperatorGroup, argv: readonly st
     const input = args.filter((arg) => arg !== "--human" && arg !== "--json");
     const data = group === "dataset" ? await runDataset(action, input)
       : group === "research" ? await (await import("./operator-research.ts")).runOperatorResearch(action, input)
-      : await (await import("./operator-eval.ts")).runOperatorEval(group, action, input);
+      : group === "usage" ? await (await import("./operator-usage.ts")).runOperatorUsage(action, input)
+      : group === "profile" ? await (await import("./operator-usage.ts")).runOperatorProfile(action, input)
+      : group === "evidence" ? await (await import("./operator-evidence.ts")).runOperatorEvidence(action, input)
+      : group === "workflow" ? await (await import("./operator-workflow.ts")).runOperatorWorkflow(action, input)
+      : group === "session" ? await (await import("./operator-session.ts")).runOperatorSession(action, input)
+      : await (await import("./operator-eval.ts")).runOperatorEval("eval", action, input);
     await print(process.stdout, human ? ["Gordon " + command, ...humanLines(data)].join("\n")
       : JSON.stringify({ formatVersion: 1, command, status: "ok", data }));
     return 0;

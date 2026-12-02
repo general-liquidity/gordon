@@ -13,6 +13,14 @@ export interface SchedulerTaskRecord {
   updatedAt: string;
 }
 
+export type SchedulerDispatchReference = {
+  correlationId: string;
+  sessionId: string;
+} & (
+  | { admission: "accepted"; queueId?: number }
+  | { admission: "rejected"; rejectionCode?: string }
+);
+
 interface RawTaskRow {
   taskId: string;
   cronExpr: string;
@@ -131,5 +139,63 @@ export function updateSchedulerTaskRunState(
         )
         .run(input.nextRunAt ?? null, input.lastRunAt ?? null, now, taskId),
     "UPDATE gateway_scheduler_tasks run-state",
+  );
+}
+
+/**
+ * Retain only the latest dispatch reference for each task. This is diagnostic
+ * metadata, not a second result store or a scheduler transition.
+ */
+export function recordSchedulerDispatchReference(
+  task: Pick<SchedulerTaskRecord, "taskId" | "createdAt" | "commandType">,
+  dispatchedAt: string,
+  receipt: SchedulerDispatchReference,
+): void {
+  const db = getDatabase();
+  executeWithLogging(
+    () => db.run(`
+      CREATE TABLE IF NOT EXISTS gateway_scheduler_dispatch_refs (
+        taskId TEXT PRIMARY KEY,
+        taskCreatedAt TEXT NOT NULL,
+        dispatchedAt TEXT NOT NULL,
+        sessionId TEXT NOT NULL,
+        commandType TEXT NOT NULL,
+        correlationId TEXT NOT NULL,
+        queueId INTEGER,
+        admission TEXT NOT NULL CHECK(admission IN ('accepted', 'rejected')),
+        rejectionCode TEXT
+      )
+    `),
+    "CREATE TABLE gateway_scheduler_dispatch_refs",
+  );
+  // Only install the reference for the run state just written. A delete,
+  // recreation or later tick must not inherit another task's dispatch.
+  using statement = db.prepare(`
+    INSERT INTO gateway_scheduler_dispatch_refs
+      (taskId, taskCreatedAt, dispatchedAt, sessionId, commandType,
+       correlationId, queueId, admission, rejectionCode)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+    WHERE EXISTS (
+      SELECT 1 FROM gateway_scheduler_tasks
+      WHERE taskId = ? AND createdAt = ? AND lastRunAt = ?
+    )
+    ON CONFLICT(taskId) DO UPDATE SET
+      taskCreatedAt = excluded.taskCreatedAt,
+      dispatchedAt = excluded.dispatchedAt,
+      sessionId = excluded.sessionId,
+      commandType = excluded.commandType,
+      correlationId = excluded.correlationId,
+      queueId = excluded.queueId,
+      admission = excluded.admission,
+      rejectionCode = excluded.rejectionCode
+  `);
+  executeWithLogging(
+    () => statement.run(
+      task.taskId, task.createdAt, dispatchedAt, receipt.sessionId, task.commandType, receipt.correlationId,
+      receipt.admission === "accepted" ? receipt.queueId ?? null : null, receipt.admission,
+      receipt.admission === "rejected" ? receipt.rejectionCode ?? null : null,
+      task.taskId, task.createdAt, dispatchedAt,
+    ),
+    "UPSERT gateway_scheduler_dispatch_refs latest",
   );
 }

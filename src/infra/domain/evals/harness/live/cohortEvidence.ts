@@ -4,9 +4,11 @@ import {
   capturedTrialSchema,
   capturePinsSchema,
   evidenceDigest,
+  modelRequestEvidenceSchema,
   repeatSchema,
   scenarioCatalogDigest,
   validateTrialEvidence,
+  usableModelRequestEvidence,
 } from "./evidence.ts";
 
 export class CaptureValidationError extends Error {
@@ -40,8 +42,12 @@ export const captureEnvironmentSchema = z
         lockfileDigest: hash,
         runtime: z.string().min(1),
         settingsDigest: hash,
+        buildDigest: hash.optional(),
+        requestEvidenceVersion: z.literal(1).optional(),
       })
-      .strict(),
+      .strict()
+      .refine((value) => value.requestEvidenceVersion !== 1 || value.buildDigest !== undefined,
+        { message: "Observed-request capture requires a runnable-build digest" }),
     provider: z
       .object({
         orchestrator: hash,
@@ -76,6 +82,19 @@ export const capturedCohortSchema = z
   })
   .strict();
 export type CapturedCohort = z.infer<typeof capturedCohortSchema>;
+
+/** Distinct from a scored cohort. Failed artifacts retain receipt diagnostics, not raw failure text. */
+export const incompleteCaptureSchema = z.strictObject({
+  kind: z.literal("capture-incomplete"), formatVersion: z.literal(1), runId: z.string().uuid(),
+  variant: z.string().min(1), repeats: repeatSchema, source: z.enum(["orchestrator", "synthetic"]),
+  pins: capturePinsSchema, environment: captureEnvironmentSchema, comparisonDigest: hash.optional(),
+  planned: z.number().int().positive(),
+  retained: z.array(capturedTrialSchema),
+  stoppedAt: z.strictObject({ caseId: z.string().min(1), repeat: repeatSchema, threadId: z.string().uuid(),
+    code: z.enum(["attempt_evidence_unavailable", "attempt_failed"]), modelRequests: modelRequestEvidenceSchema.optional(),
+  }),
+});
+export type IncompleteCapture = z.infer<typeof incompleteCaptureSchema>;
 
 const capturePreflightSchema = z
   .object({
@@ -160,6 +179,12 @@ export function parseCapturedCohort(
   const slots = new Set<string>();
   const identities = new Set<string>([cohort.runId]);
   for (const trial of cohort.trials) {
+    if (cohort.source === "orchestrator" && cohort.environment.harness.requestEvidenceVersion === 1 &&
+        !usableModelRequestEvidence(trial.answer.modelRequests)) {
+      throw new CaptureValidationError("capture_receipt_invalid", "Observed model request evidence is incomplete", {
+        caseId: trial.binding.caseId, repeat: trial.binding.repeat,
+      });
+    }
     const { binding, trace } = trial;
     const scenario = expected.get(binding.caseId);
     const slot = JSON.stringify([binding.caseId, binding.repeat]);
@@ -182,7 +207,8 @@ export function parseCapturedCohort(
         scope,
       );
     }
-    for (const id of [binding.attemptId, binding.threadId, trace.trace_id]) {
+    const modelReceipt = trial.answer.modelRequests?.receiptId;
+    for (const id of [binding.attemptId, binding.threadId, trace.trace_id, ...(modelReceipt ? [modelReceipt] : [])]) {
       if (identities.has(id)) {
         throw new CaptureValidationError(
           "capture_identity_reused",
