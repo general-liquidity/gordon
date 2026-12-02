@@ -11,6 +11,7 @@ export class EvalEvidenceUnavailable extends Error {
 /** Project only events belonging to this invocation, in call order. */
 export async function collectEvalStream(
   events: AsyncIterable<StreamEvent>,
+  opts: { requireObservedResponse?: boolean } = {},
 ): Promise<{ response: string; toolCalls: NormalizedToolCall[]; tokens?: number }> {
   const calls = new Map<string, { call: NormalizedToolCall; complete: boolean }>();
   let terminal: StreamEvent | undefined;
@@ -43,12 +44,17 @@ export async function collectEvalStream(
     }
   }
   if (!terminal?.content?.trim()) throw new EvalEvidenceUnavailable("no completed response");
+  if (opts.requireObservedResponse && terminal.evalEvidence !== "observed") {
+    throw new EvalEvidenceUnavailable("terminal response did not come from a complete rich stream");
+  }
   if ([...calls.values()].some((value) => !value.complete)) {
     throw new EvalEvidenceUnavailable("tool call was not settled");
   }
   return {
     response: terminal.content,
     toolCalls: [...calls.values()].map(({ call }) => call),
-    ...(terminal.usage?.metered && { tokens: terminal.usage.totalTokens }),
+    ...(terminal.usage?.metered &&
+      Number.isSafeInteger(terminal.usage.totalTokens) &&
+      terminal.usage.totalTokens >= 0 && { tokens: terminal.usage.totalTokens }),
   };
 }

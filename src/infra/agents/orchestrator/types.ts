@@ -36,6 +36,8 @@ export interface StreamEvent {
   agentName?: string;
   stepIndex?: number;
   error?: string;
+  /** Strict eval capture accepts only a rich stream with an original response. */
+  evalEvidence?: "observed" | "fallback";
   usage?: {
     metered?: boolean;
     promptTokens: number;

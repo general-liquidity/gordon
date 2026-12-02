@@ -11,8 +11,22 @@
 import { randomUUID } from "node:crypto";
 
 import { processMessageStream } from "../../../../agents/orchestrator.ts";
+import type { StreamEvent } from "../../../../agents/orchestrator/types.ts";
 import { AuditChain } from "../../../../../core/audit/chain.ts";
+import { verifyAuditChain } from "../../../../../core/audit/signing.ts";
 import { collectEvalStream, EvalEvidenceUnavailable } from "./capture.ts";
+import { redactString } from "../../../../platform/observability/valueRedaction.ts";
+import {
+  bindingEvent,
+  boundAnswer,
+  capturedTrialSchema,
+  EVAL_TRACE_SOURCE,
+  evidenceDigest,
+  validateTrialEvidence,
+  type AttemptBinding,
+  type CapturedAnswer,
+  type CapturedTrial,
+} from "./evidence.ts";
 import type { GordonContext } from "../../../../agents/types.ts";
 import type { Message } from "../../../../ai/llm/types.ts";
 import { runEvalSuite } from "../runner.ts";
@@ -29,11 +43,15 @@ export interface RunScenarioLiveOptions {
   variantLabel?: string;
   threadId?: string;
   context?: GordonContext;
+  capture?: Pick<AttemptBinding, "pins" | "repeat" | "runId">;
+  /** Test-only injection; any receipt from this stream is classified as synthetic. */
+  syntheticStream?: (userMessage: string, context: GordonContext) => AsyncIterable<StreamEvent>;
 }
 
 export interface ScenarioLiveResult {
   trajectory: EvalTrajectory;
   normalized: NormalizedTrace;
+  capturedTrial?: CapturedTrial;
 }
 
 export interface LiveVariantInput {
@@ -155,19 +173,37 @@ export async function runScenarioLive(
   }
   const attemptId = randomUUID();
   const attemptContext = { ...context, threadId };
+  const binding: AttemptBinding | undefined = opts.capture && {
+    ...opts.capture,
+    variant: variantLabel,
+    source: opts.syntheticStream ? "synthetic" : "orchestrator",
+    caseId: scenario.id,
+    caseDigest: evidenceDigest(scenario),
+    configDigest: evidenceDigest(context.config),
+    attemptId,
+    threadId,
+  };
   const chain = AuditChain.getInstance();
   const trace = chain.startTrace({
     type: "user_message",
-    event_type: `eval.attempt:${attemptId}`,
-    source: "gordon-eval-stream",
-    payload_summary: `case=${scenario.id}`,
+    event_type: binding ? bindingEvent(binding) : `eval.attempt:${attemptId}`,
+    source: EVAL_TRACE_SOURCE,
+    payload_summary: "Invoked eval action stream",
   });
   const step = trace.addAgentStep("eval-orchestrator");
   const started = performance.now();
   const evidence = await collectEvalStream(
-    processMessageStream(scenario.userInput, attemptContext, threadId, context.userId),
+    opts.syntheticStream
+      ? opts.syntheticStream(scenario.userInput, attemptContext)
+      : processMessageStream(scenario.userInput, attemptContext, threadId, context.userId),
+    { requireObservedResponse: true },
   );
   const elapsed = performance.now() - started;
+  const answer: CapturedAnswer = {
+    response: redactString(evidence.response),
+    latencyMs: elapsed,
+    ...(evidence.tokens !== undefined && { tokens: evidence.tokens }),
+  };
   for (const call of evidence.toolCalls) {
     step.addToolCall({
       tool_name: call.name,
@@ -177,29 +213,48 @@ export async function runScenarioLive(
       success: call.ok,
     });
   }
-  trace.setOutcome({ type: "analysis_complete", details: "Observed terminal stream event" });
+  trace.setOutcome({ type: "analysis_complete", details: boundAnswer(answer) });
   const saved = chain.finishAndSave(trace);
+  const persisted = chain.getTraceById(saved.trace_id);
+  if (
+    !persisted ||
+    persisted.trace_id !== trace.traceId ||
+    persisted.content_hash !== saved.content_hash ||
+    !verifyAuditChain([persisted]).valid
+  ) {
+    throw new EvalEvidenceUnavailable("exact attempt trace did not verify after persistence");
+  }
+  const capturedTrial = binding
+    ? capturedTrialSchema.parse({
+        binding,
+        answer,
+        trace: persisted,
+        traceDigest: persisted.content_hash,
+      })
+    : undefined;
+  if (capturedTrial) validateTrialEvidence(capturedTrial);
   return {
     trajectory: {
       id: variantLabel,
       messages: [
         { role: "system", content: scenario.systemPrompt },
         { role: "user", content: scenario.userInput },
-        { role: "assistant", content: evidence.response },
+        { role: "assistant", content: answer.response },
       ],
       metadata: {
         mode: "captured",
         threadId,
         scenarioId: scenario.id,
         attemptId,
-        traceId: saved.trace_id,
+        traceId: persisted.trace_id,
       },
       cost: {
         latencyMs: elapsed,
-        ...(evidence.tokens && { tokens: evidence.tokens }),
+        ...(evidence.tokens !== undefined && { tokens: evidence.tokens }),
       },
     },
     normalized: { toolCalls: evidence.toolCalls, outcomeType: "analysis_complete" },
+    ...(capturedTrial && { capturedTrial }),
   };
 }
 

@@ -16,8 +16,6 @@ import {
   fixtureThreadId,
   parseGoldTraces,
   parseTrajectoryFixture,
-  validateScoredCohort,
-  type TrajectoryFixtureFile,
 } from "./fixtureAdapter.ts";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -34,50 +32,6 @@ const SAMPLE_SCENARIO: EvalScenario = {
 function readJson(path: string): unknown {
   return JSON.parse(readFileSync(path, "utf8"));
 }
-
-describe("scored cohort admission", () => {
-  function fixture(variantLabel: string): TrajectoryFixtureFile {
-    return parseTrajectoryFixture({
-      formatVersion: 1,
-      provenance: { generatedAt: "test", generatedBy: "test", producer: "test", scenarioCount: 1 },
-      variantLabel,
-      trajectories: [
-        {
-          scenarioId: "case",
-          id: variantLabel,
-          messages: [{ role: "assistant", content: "Fixture result" }],
-          metadata: {
-            mode: "captured",
-            model: "fixture-model",
-            repeat: 0,
-            caseDigest: "a".repeat(64),
-            dataDigest: "b".repeat(64),
-            providerDigest: "c".repeat(64),
-            harnessDigest: "d".repeat(64),
-          },
-          cost: { tokens: 97, latencyMs: 180, costUsd: 0.003 },
-        },
-      ],
-    });
-  }
-
-  it("preserves observed cost when admitting matched cases", () => {
-    const base = fixture("base");
-    validateScoredCohort(base, fixture("next"), ["case"]);
-    expect(base.trajectories[0]?.cost).toEqual({ tokens: 97, latencyMs: 180, costUsd: 0.003 });
-  });
-
-  it("refuses empty overlap, duplicate cases and changed evidence pins", () => {
-    const base = fixture("base");
-    const next = fixture("next");
-    expect(() => validateScoredCohort(base, next, ["unrelated"])).toThrow();
-    expect(() => validateScoredCohort(base, next, ["case", "other"])).toThrow();
-    next.trajectories[0]!.metadata!.repeat = 1;
-    expect(() => validateScoredCohort(base, next, ["case"])).toThrow();
-    next.trajectories.push(next.trajectories[0]!);
-    expect(() => validateScoredCohort(base, next, ["case"])).toThrow();
-  });
-});
 
 describe("deterministicUuid", () => {
   it("is stable for the same seed and uuid-shaped", () => {

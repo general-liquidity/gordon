@@ -678,11 +678,14 @@ export async function* processMessageStream(
     logger.info(`Stream result keys: ${streamKeys.join(", ")}`);
 
     // ── Primary: fullStream (rich typed events — tool calls, reasoning, agent switches) ──
+    let evalEvidence: StreamEvent["evalEvidence"] = "fallback";
     if (streamObj?.fullStream) {
       const reader = (
         streamObj.fullStream as unknown as ReadableStream<InternalStreamChunk>
       ).getReader();
       let streamEndedNormally = false;
+      let stops = 0;
+      let incompleteEvalStream = false;
       try {
         while (true) {
           const { done, value } = await readStreamChunkWithAbort(reader, signal);
@@ -691,6 +694,14 @@ export async function* processMessageStream(
             break;
           }
           const chunk = value as InternalStreamChunk;
+          if (chunk.type === "finish") {
+            if (chunk.payload?.stepResult?.reason === "stop") stops++;
+            else incompleteEvalStream = true;
+          } else if (
+            ["abort", "error", "tool-call-suspended", "tool-call-approval"].includes(chunk.type)
+          ) {
+            incompleteEvalStream = true;
+          }
           try {
             bridgeStreamEvent(chunk as any, 0);
           } catch {
@@ -721,6 +732,9 @@ export async function* processMessageStream(
             payload: { eventType: "subagent_stop_stream_end" },
           });
         }
+      }
+      if (streamEndedNormally && !incompleteEvalStream && stops === 1 && state.fullText.trim()) {
+        evalEvidence = "observed";
       }
     }
     // ── Fallback: textStream (simple text chunks, no tool/agent events) ──
@@ -816,7 +830,13 @@ export async function* processMessageStream(
       yield { type: "text_delta", content: state.fullText, agentName: state.currentAgent };
     }
 
-    yield { type: "done", content: state.fullText, usage, agentName: state.currentAgent };
+    yield {
+      type: "done",
+      content: state.fullText,
+      usage,
+      agentName: state.currentAgent,
+      evalEvidence,
+    };
     reactStage = advanceReActStage(reactStage, "response_dispatched");
     // Phase 2 lazy MCP discovery — refresh cache in background AFTER the
     // first user-visible response so subsequent cold starts are fast.

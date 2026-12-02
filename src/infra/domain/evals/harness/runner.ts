@@ -127,16 +127,15 @@ export async function runEvalSuite(input: RunSuiteInput): Promise<RunSuiteResult
   for (const v of input.variants) perVariantScenarios.set(v.variantLabel, []);
 
   // Cost accumulators — only fold in trajectories from scenarios that were
-  // actually judged (skipped scenarios don't count). `metered` tracks whether
-  // ANY trajectory carried the field, so an unmetered run reports `undefined`
-  // rather than a misleading zero.
+  // actually judged (skipped scenarios don't count). Strict comparisons omit
+  // a metric if even one scenario was unmetered, rather than compare subtotals.
   interface CostAccumulator {
     costUsd: number;
     tokens: number;
     latencyMs: number;
-    meteredCost: boolean;
-    meteredTokens: boolean;
-    meteredLatency: boolean;
+    meteredCost: number;
+    meteredTokens: number;
+    meteredLatency: number;
   }
   const perVariantCost = new Map<string, CostAccumulator>();
   for (const v of input.variants) {
@@ -144,9 +143,9 @@ export async function runEvalSuite(input: RunSuiteInput): Promise<RunSuiteResult
       costUsd: 0,
       tokens: 0,
       latencyMs: 0,
-      meteredCost: false,
-      meteredTokens: false,
-      meteredLatency: false,
+      meteredCost: 0,
+      meteredTokens: 0,
+      meteredLatency: 0,
     });
   }
 
@@ -178,22 +177,25 @@ export async function runEvalSuite(input: RunSuiteInput): Promise<RunSuiteResult
       if (!acc || !c.cost) continue;
       if (typeof c.cost.costUsd === "number") {
         acc.costUsd += c.cost.costUsd;
-        acc.meteredCost = true;
+        acc.meteredCost++;
       }
       if (typeof c.cost.tokens === "number") {
         acc.tokens += c.cost.tokens;
-        acc.meteredTokens = true;
+        acc.meteredTokens++;
       }
       if (typeof c.cost.latencyMs === "number") {
         acc.latencyMs += c.cost.latencyMs;
-        acc.meteredLatency = true;
+        acc.meteredLatency++;
       }
     }
 
     if (input.panelOptions) {
       const panelResult = await judgeTrajectoriesPanel(
         { scenario, trajectories },
-        input.panelOptions,
+        {
+          ...input.panelOptions,
+          requireAllScores: input.requireCompleteEvidence || input.panelOptions.requireAllScores,
+        },
       );
       if (
         input.requireCompleteEvidence &&
@@ -219,7 +221,13 @@ export async function runEvalSuite(input: RunSuiteInput): Promise<RunSuiteResult
         });
       }
     } else {
-      const judgeResult = await judgeTrajectories({ scenario, trajectories }, input.judgeOptions);
+      const judgeResult = await judgeTrajectories(
+        { scenario, trajectories },
+        {
+          ...input.judgeOptions,
+          requireAllScores: input.requireCompleteEvidence || input.judgeOptions?.requireAllScores,
+        },
+      );
       if (input.requireCompleteEvidence && judgeResult.fallback) {
         throw new Error(`Judge unavailable for ${scenario.id}: ${judgeResult.fallback.reason}`);
       }
@@ -257,12 +265,15 @@ export async function runEvalSuite(input: RunSuiteInput): Promise<RunSuiteResult
           );
     const costAcc = perVariantCost.get(v.variantLabel);
     let cost: TrajectoryCost | undefined;
-    if (costAcc && (costAcc.meteredCost || costAcc.meteredTokens || costAcc.meteredLatency)) {
-      cost = {
-        ...(costAcc.meteredCost && { costUsd: Number(costAcc.costUsd.toFixed(6)) }),
-        ...(costAcc.meteredTokens && { tokens: costAcc.tokens }),
-        ...(costAcc.meteredLatency && { latencyMs: costAcc.latencyMs }),
+    if (costAcc) {
+      const observed = (count: number) =>
+        count > 0 && (!input.requireCompleteEvidence || count === perScenario.length);
+      const totals: TrajectoryCost = {
+        ...(observed(costAcc.meteredCost) && { costUsd: Number(costAcc.costUsd.toFixed(6)) }),
+        ...(observed(costAcc.meteredTokens) && { tokens: costAcc.tokens }),
+        ...(observed(costAcc.meteredLatency) && { latencyMs: costAcc.latencyMs }),
       };
+      if (Object.keys(totals).length) cost = totals;
     }
     return {
       variantLabel: v.variantLabel,

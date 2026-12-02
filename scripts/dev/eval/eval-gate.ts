@@ -18,7 +18,7 @@
  *      array of AuditTrace from paper-mode captures). An explicitly set but
  *      missing/malformed path FAILS the gate — never skips.
  *   4. LLM-judge regression (opt-in, key-gated) — activates when
- *      GORDON_EVAL_CANDIDATE points at a trajectory-fixture JSON. Baseline
+ *      GORDON_EVAL_CANDIDATE points at a version-2 captured cohort. Baseline
  *      must be supplied with GORDON_EVAL_BASELINE as a captured, pinned
  *      comparison cohort. Requires an LLM key (DEDALUS_API_KEY /
  *      OPENAI_API_KEY / INCEPTION_API_KEY) — activating without one fails
@@ -36,16 +36,13 @@ import {
   scoreTrace,
   runEvalSuite,
   detectRegressions,
-  type EvalTrajectory,
-  type RunVariantInput,
 } from "../../../src/infra/domain/evals/harness/index.ts";
+import { prepareScoredCohorts } from "../../../src/infra/domain/evals/harness/live/cohort.ts";
 import {
   BASELINE_TRAJECTORIES_FIXTURE_PATH,
   GOLD_TRACES_FIXTURE_PATH,
   parseGoldTraces,
   parseTrajectoryFixture,
-  validateScoredCohort,
-  type TrajectoryFixtureFile,
 } from "../../../src/infra/domain/evals/fixtures/fixtureAdapter.ts";
 
 let failed = false;
@@ -148,12 +145,14 @@ console.log("[3/4] Gold-trace process checks");
 console.log("[4/4] LLM-judge regression (opt-in)");
 {
   const candPath = envPath("GORDON_EVAL_CANDIDATE");
-  if (!candPath) {
+  const basePath = envPath("GORDON_EVAL_BASELINE");
+  if (!candPath && basePath) {
+    fail("GORDON_EVAL_BASELINE is set without GORDON_EVAL_CANDIDATE");
+  } else if (!candPath) {
     console.log(
       "  – GORDON_EVAL_CANDIDATE not set; skipping (requires captured baseline and candidate cohorts plus an LLM key)",
     );
   } else {
-    const basePath = envPath("GORDON_EVAL_BASELINE");
     const hasKey =
       envPath("DEDALUS_API_KEY") !== undefined ||
       envPath("OPENAI_API_KEY") !== undefined ||
@@ -173,26 +172,20 @@ console.log("[4/4] LLM-judge regression (opt-in)");
       );
     } else {
       try {
-        const toVariant = (f: TrajectoryFixtureFile): RunVariantInput => {
-          const map = new Map<string, EvalTrajectory>();
-          for (const t of f.trajectories) map.set(t.scenarioId, t);
-          return { variantLabel: f.variantLabel, trajectoriesByScenario: map };
-        };
-        const base = parseTrajectoryFixture(readJson(basePath));
-        const cand = parseTrajectoryFixture(readJson(candPath));
-        validateScoredCohort(base, cand, generatedIds);
-        const result = await runEvalSuite({
-          scenarios,
-          variants: [toVariant(base), toVariant(cand)],
-          requireCompleteEvidence: true,
-        });
-        const report = detectRegressions(result.results[0]!, result.results[1]!);
-        if (report.hasBlockingRegression) {
-          fail(`blocking regression: ${report.regressions.map((r) => r.scenarioId).join(", ")}`);
-        } else {
-          ok(
-            `no blocking regression across ${scenarios.length}/${scenarios.length} cases (Δagg ${report.aggregateDelta})`,
-          );
+        const comparisons = prepareScoredCohorts(readJson(basePath), readJson(candPath), scenarios);
+        for (const [i, variants] of comparisons.entries()) {
+          const result = await runEvalSuite({ scenarios, variants, requireCompleteEvidence: true });
+          const report = detectRegressions(result.results[0]!, result.results[1]!);
+          const trial = `repeat ${i + 1}/${comparisons.length}`;
+          if (report.hasBlockingRegression) {
+            fail(
+              `${trial} blocking regression: ${report.regressions.map((r) => r.scenarioId).join(", ")}`,
+            );
+          } else {
+            ok(
+              `${trial}: no blocking regression across ${scenarios.length}/${scenarios.length} cases (Δagg ${report.aggregateDelta})`,
+            );
+          }
         }
       } catch (err) {
         fail(`judge leg failed: ${err instanceof Error ? err.message : String(err)}`);

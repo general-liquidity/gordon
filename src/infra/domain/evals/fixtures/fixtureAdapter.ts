@@ -3,7 +3,7 @@
  * EvalTrajectory + NormalizedTrace) into the two shapes the eval gate
  * (`scripts/dev/eval/eval-gate.ts`) consumes:
  *   - AuditTrace[] for the gold-trace process-check leg, and
- *   - the trajectory-fixture file format for the LLM-judge regression leg.
+ *   - a synthetic trajectory file for structural coverage checks.
  *
  * The dry-run producer emits a NormalizedTrace (flat tool-call sequence) but
  * the gold-trace leg scores AuditTrace via scoreTrace — this is the smallest
@@ -36,7 +36,7 @@ export const FIXTURE_TIMESTAMP = "2026-01-01T00:00:00.000Z";
 
 const FIXTURES_DIR = dirname(fileURLToPath(import.meta.url));
 
-/** Committed baseline trajectory fixture (LLM-judge regression leg input). */
+/** Committed synthetic trajectory fixture (structural gate input). */
 export const BASELINE_TRAJECTORIES_FIXTURE_PATH = join(FIXTURES_DIR, "baseline-trajectories.json");
 
 /** Committed gold-trace fixture (deterministic process-check leg input). */
@@ -193,65 +193,6 @@ const GoldTraceFixtureFileSchema = z.object({
 /** Parse + validate a trajectory fixture file (baseline or candidate). Throws on malformed input. */
 export function parseTrajectoryFixture(raw: unknown): TrajectoryFixtureFile {
   return TrajectoryFixtureFileSchema.parse(raw);
-}
-
-/** Validate the admitted model comparison separately from structural dry-run fixtures. */
-export function validateScoredCohort(
-  base: TrajectoryFixtureFile,
-  candidate: TrajectoryFixtureFile,
-  expectedIds: readonly string[],
-): void {
-  const expected = new Set(expectedIds);
-  if (!expected.size || expected.size !== expectedIds.length) {
-    throw new Error("Scored cohort requires a nonempty suite with distinct case IDs");
-  }
-  if (base.variantLabel === candidate.variantLabel) {
-    throw new Error("Scored cohort requires distinct variant labels");
-  }
-  const index = (fixture: TrajectoryFixtureFile) => {
-    const rows = new Map<string, EvalTrajectory>();
-    for (const row of fixture.trajectories) {
-      if (!expected.has(row.scenarioId) || rows.has(row.scenarioId)) {
-        throw new Error(`${fixture.variantLabel}: unexpected or duplicate case ${row.scenarioId}`);
-      }
-      if (row.metadata?.mode !== "captured") {
-        throw new Error(`${fixture.variantLabel}: case ${row.scenarioId} is not captured evidence`);
-      }
-      for (const key of ["caseDigest", "dataDigest", "providerDigest", "harnessDigest"] as const) {
-        const digest = row.metadata[key];
-        if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) {
-          throw new Error(`${fixture.variantLabel}: case ${row.scenarioId} has no ${key}`);
-        }
-      }
-      if (
-        typeof row.metadata.model !== "string" ||
-        !row.metadata.model.trim() ||
-        typeof row.metadata.repeat !== "number" ||
-        !Number.isSafeInteger(row.metadata.repeat) ||
-        row.metadata.repeat < 0
-      ) {
-        throw new Error(
-          `${fixture.variantLabel}: case ${row.scenarioId} has no model or repeat pin`,
-        );
-      }
-      rows.set(row.scenarioId, row);
-    }
-    if (rows.size !== expected.size || fixture.provenance.scenarioCount !== expected.size) {
-      throw new Error(
-        `${fixture.variantLabel}: captured ${rows.size}/${expected.size} required cases`,
-      );
-    }
-    return rows;
-  };
-  const baseline = index(base);
-  const next = index(candidate);
-  for (const id of expected) {
-    const before = baseline.get(id)!.metadata!;
-    const after = next.get(id)!.metadata!;
-    for (const key of ["caseDigest", "dataDigest", "providerDigest", "model", "repeat"] as const) {
-      if (before[key] !== after[key]) throw new Error(`Case ${id}: comparison changed ${key}`);
-    }
-  }
 }
 
 export interface ParsedGoldTraces {

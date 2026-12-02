@@ -53,6 +53,7 @@ export interface StreamChunk {
     text?: string;
     args?: Record<string, unknown>;
     result?: unknown;
+    stepResult?: { reason?: string };
   };
 }
 

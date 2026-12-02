@@ -12,11 +12,15 @@ on:
       - "src/infra/safety/**"
       - "src/runtime/permissions/**"
       - "src/core/execution/**"
+      - "src/core/audit/**"
       - "src/gateway/**"
       - "src/infra/trading/**"
       - "src/infra/agents/prompt-sections/**"
+      - "src/infra/agents/orchestrator.ts"
+      - "src/infra/agents/orchestrator/**"
       - "src/infra/agents/tools/**"
       - "src/app/**"
+      - "scripts/dev/eval/eval-capture.ts"
       - "scripts/dev/eval/eval-gate.ts"
       - "scripts/dev/eval/eval-live-runner.ts"
   workflow_dispatch: {}
@@ -63,6 +67,9 @@ jobs:
 
       - name: Eval live runner dry-run (Phase 4)
         run: GORDON_EVAL_DRY_RUN=1 bun run scripts/dev/eval/eval-live-runner.ts --k 1
+
+      - name: Eval capture plan
+        run: bun run scripts/dev/eval/eval-capture.ts --dry-run --repeats 2
 
   judged-eval:
     name: Judged eval (manual, trusted inputs only)

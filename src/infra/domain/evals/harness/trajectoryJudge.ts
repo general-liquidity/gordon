@@ -120,6 +120,8 @@ export interface JudgeOptions {
   client?: LLMClient;
   /** Temperature for the judge call. Lower = more deterministic. Default 0.1. */
   temperature?: number;
+  /** Refuse raw missing, duplicate, or unrelated rows before lenient normalization. */
+  requireAllScores?: boolean;
 }
 
 /**
@@ -207,6 +209,23 @@ export async function judgeTrajectories(
     );
   }
 
+  if (options.requireAllScores) {
+    const observed = new Set(
+      parsed.scores.filter((row) => Number.isFinite(row.score)).map((row) => row.trajectory_id),
+    );
+    if (
+      parsed.scores.length !== request.trajectories.length ||
+      observed.size !== parsed.scores.length ||
+      request.trajectories.some(({ id }) => !observed.has(id))
+    ) {
+      return fallbackResult(
+        request,
+        judgeModel,
+        "judge did not return one measured score per requested trajectory",
+        Date.now() - startTime,
+      );
+    }
+  }
   const scored = normalizeAndRank(parsed.scores, request.trajectories);
   return {
     scenarioId: request.scenario.id,
