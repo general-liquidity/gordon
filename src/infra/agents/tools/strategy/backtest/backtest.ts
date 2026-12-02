@@ -225,6 +225,7 @@ async function fetchRangeViaDataset(
         marketFamily: "crypto",
         fetchTimeMs: Date.now() - fetchStart,
         fromCache: true,
+        observedAt: Date.now(),
       },
     };
   } catch {

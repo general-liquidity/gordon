@@ -32,12 +32,12 @@
  */
 
 import { createHash } from "node:crypto";
-import { getDatabase, executeWithLogging, withTransaction } from "../storage/database.ts";
+import { getDatabase, getDatabaseGeneration, executeWithLogging, withTransaction } from "../storage/database.ts";
 import { createModuleLogger } from "../logger/index.ts";
 
 const logger = createModuleLogger("ohlcv-cache");
 
-let tableInitialized = false;
+let tableGeneration: number | undefined;
 
 export interface CachedCandle {
   open: number;
@@ -72,8 +72,8 @@ export interface ReadCandlesOptions {
 }
 
 function ensureTable(): void {
-  if (tableInitialized) return;
   const db = getDatabase();
+  if (tableGeneration === getDatabaseGeneration()) return;
   executeWithLogging(
     () =>
       db.run(`
@@ -106,14 +106,27 @@ function ensureTable(): void {
     () => db.run("CREATE INDEX IF NOT EXISTS idx_ohlcv_stored_at ON ohlcv_candles(stored_at)"),
     "CREATE INDEX idx_ohlcv_stored_at",
   );
-  tableInitialized = true;
+  db.run(`
+    CREATE TABLE IF NOT EXISTS ohlcv_observed_revisions (
+      revision INTEGER PRIMARY KEY,
+      venue TEXT NOT NULL, symbol TEXT NOT NULL, timeframe TEXT NOT NULL, bar_ts INTEGER NOT NULL,
+      open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL, volume REAL NOT NULL,
+      close_ts INTEGER, observed_at INTEGER NOT NULL, source_hash TEXT NOT NULL
+    )
+  `);
+  db.run(`
+    CREATE INDEX IF NOT EXISTS idx_ohlcv_observed_revision
+    ON ohlcv_observed_revisions(venue, symbol, timeframe, bar_ts, observed_at, revision)
+  `);
+  tableGeneration = getDatabaseGeneration();
 }
 
 export function _resetCacheForTests(): void {
-  tableInitialized = false;
+  tableGeneration = undefined;
   try {
     const db = getDatabase();
     db.run("DROP TABLE IF EXISTS ohlcv_candles");
+    db.run("DROP TABLE IF EXISTS ohlcv_observed_revisions");
   } catch {
     // Table didn't exist — nothing to drop.
   }
@@ -162,6 +175,20 @@ export function upsertCandles(
     "INSERT OR IGNORE INTO ohlcv_candles (venue, symbol, timeframe, bar_ts, open, high, low, close, volume, close_ts, stored_at, source_hash) " +
       "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
+  const latest = db.prepare<{ source_hash: string; close_ts: number | null; observed_at: number }, [string, string, string, number]>(`
+    SELECT source_hash, close_ts, observed_at FROM ohlcv_observed_revisions
+    WHERE venue = ? AND symbol = ? AND timeframe = ? AND bar_ts = ?
+    ORDER BY observed_at DESC, revision DESC LIMIT 1
+  `);
+  const original = db.prepare<{ source_hash: string; close_ts: number | null; observed_at: number }, [string, string, string, number]>(`
+    SELECT source_hash, close_ts, stored_at AS observed_at FROM ohlcv_candles
+    WHERE venue = ? AND symbol = ? AND timeframe = ? AND bar_ts = ?
+  `);
+  const recordRevision = db.prepare(`
+    INSERT INTO ohlcv_observed_revisions (
+      venue, symbol, timeframe, bar_ts, open, high, low, close, volume, close_ts, observed_at, source_hash
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
 
   let inserted = 0;
   let skipped = 0;
@@ -192,7 +219,15 @@ export function upsertCandles(
       // INSERT OR IGNORE yields changes=0 when the row already existed.
       const changes = (info as { changes?: number }).changes ?? 0;
       if (changes > 0) inserted++;
-      else skipped++;
+      else {
+        skipped++;
+        const previous = latest.get(v, s, tf, c.openTime) ?? original.get(v, s, tf, c.openTime);
+        const firstClosedObservation = previous && closeTs !== null &&
+          previous.observed_at < closeTs && closeTs <= now;
+        if (previous && (previous.source_hash !== hash || previous.close_ts !== closeTs || firstClosedObservation)) {
+          recordRevision.run(v, s, tf, c.openTime, c.open, c.high, c.low, c.close, c.volume, closeTs, now, hash);
+        }
+      }
     }
   });
 
@@ -200,6 +235,52 @@ export function upsertCandles(
     logger.debug("Cached candles", { venue: v, symbol: s, timeframe: tf, inserted, skipped });
   }
   return { inserted, skipped };
+}
+
+export interface LocallyObservedCandle extends CachedCandle {
+  observedAt: number;
+  sourceHash: string;
+  revision: number;
+}
+
+/**
+ * Last locally observed version of each bar as of T, anchored on the existing
+ * first-writer evidence. This does not claim that a vendor published it at T.
+ */
+export function readCandleVintage(
+  venue: string,
+  symbol: string,
+  timeframe: string,
+  cutoff: number,
+  limit: number,
+): LocallyObservedCandle[] {
+  if (!Number.isSafeInteger(cutoff) || !Number.isSafeInteger(limit) || limit <= 0) return [];
+  ensureTable();
+  const key = [venue.trim(), symbol.trim().toUpperCase(), timeframe.trim(), cutoff] as const;
+  const rows = getDatabase().query<{
+    bar_ts: number; open: number; high: number; low: number; close: number; volume: number;
+    close_ts: number | null; observed_at: number; source_hash: string; revision: number;
+  }, Array<string | number>>(`
+    WITH observations AS (
+      SELECT bar_ts, open, high, low, close, volume, close_ts, stored_at AS observed_at, source_hash, 0 AS revision
+      FROM ohlcv_candles
+      WHERE venue = ? AND symbol = ? AND timeframe = ? AND stored_at <= ? AND close_ts <= stored_at
+      UNION ALL
+      SELECT bar_ts, open, high, low, close, volume, close_ts, observed_at, source_hash, revision
+      FROM ohlcv_observed_revisions
+      WHERE venue = ? AND symbol = ? AND timeframe = ? AND observed_at <= ? AND close_ts <= observed_at
+    ),
+    ranked AS (
+      SELECT *, ROW_NUMBER() OVER (PARTITION BY bar_ts ORDER BY observed_at DESC, revision DESC) AS rank
+      FROM observations WHERE bar_ts <= ?
+    )
+    SELECT * FROM (SELECT * FROM ranked WHERE rank = 1 ORDER BY bar_ts DESC LIMIT ?) ORDER BY bar_ts ASC
+  `).all(...key, ...key, cutoff, limit);
+  return rows.map((row) => ({
+    openTime: row.bar_ts, open: row.open, high: row.high, low: row.low, close: row.close,
+    volume: row.volume, closeTime: row.close_ts ?? undefined, observedAt: row.observed_at,
+    sourceHash: row.source_hash, revision: row.revision,
+  }));
 }
 
 /** Read cached candles for (venue, symbol, timeframe). Filters by bar
@@ -288,6 +369,8 @@ export function countCachedCandles(venue: string, symbol: string, timeframe: str
 export function pruneCacheBefore(thresholdMs: number): number {
   ensureTable();
   const db = getDatabase();
-  const result = db.run("DELETE FROM ohlcv_candles WHERE stored_at < ?", [thresholdMs]);
-  return (result as { changes?: number }).changes ?? 0;
+  return withTransaction(() => {
+    db.run("DELETE FROM ohlcv_observed_revisions WHERE observed_at < ?", [thresholdMs]);
+    return db.run("DELETE FROM ohlcv_candles WHERE stored_at < ?", [thresholdMs]).changes;
+  });
 }

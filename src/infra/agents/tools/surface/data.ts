@@ -28,7 +28,7 @@ import { getPositionManager, type PositionRecord } from "../../../../core/positi
 import { getCryptoNewsHeadlinesTool as implCryptoNews } from "../news/news.ts";
 import { getStockNewsHeadlinesTool as implStockNews } from "../news/stockNews.ts";
 import { filterByAsOf } from "./retrieval-helpers.ts";
-import { upsertCandles, readCandles, type CachedCandle } from "../../../data/ohlcvCache.ts";
+import { upsertCandles, readCandleVintage, type CachedCandle } from "../../../data/ohlcvCache.ts";
 import {
   upsertOrderbookSnapshot,
   readOrderbookSnapshot,
@@ -133,7 +133,7 @@ export const getMarketDataTool = createTool({
       .string()
       .optional()
       .describe(
-        "ISO timestamp. For dataType='candles' or 'orderbook': read from the local cache, returning only rows whose stored_at <= asOf. Use for replay — 'what was the chart / book at time T?'. When set, no live exchange fetch is performed; a cache miss returns empty data. Other dataTypes ignore this field.",
+        "ISO timestamp. Candles and order books read local observations only. Candles return the last locally observed closed revision as of this time, not a reconstruction of provider publication history. No live fallback.",
       ),
   }),
   outputSchema: z.object({
@@ -143,6 +143,7 @@ export const getMarketDataTool = createTool({
     data: z.unknown(),
     fetchedAt: z.string(),
     cacheSource: z.enum(["live", "cache", "live+cache-miss"]).optional(),
+    evidenceScope: z.enum(["local_observation_only"]).optional(),
   }),
   execute: async (
     args: {
@@ -168,7 +169,7 @@ export const getMarketDataTool = createTool({
       const tf = args.timeframe ?? "1h";
       const cutoff = Date.parse(args.asOf);
       const cached = Number.isFinite(cutoff)
-        ? readCandles(venue, args.symbol, tf, { asOfStoredAt: cutoff, limit: args.limit ?? 100 })
+        ? readCandleVintage(venue, args.symbol, tf, cutoff, args.limit ?? 100)
         : [];
       return {
         dataType: "candles",
@@ -177,6 +178,7 @@ export const getMarketDataTool = createTool({
         data: cached,
         fetchedAt: new Date().toISOString(),
         cacheSource: cached.length > 0 ? ("cache" as const) : ("live+cache-miss" as const),
+        evidenceScope: "local_observation_only" as const,
       };
     }
 

@@ -1,4 +1,5 @@
 import type { BacktestMetrics } from "../../../backtest/types.ts";
+import type { HistoricalCoverageEvidence } from "./historical-coverage.ts";
 
 export type MarketFamily = "crypto" | "stocks";
 export type DatasetKind = "raw_ohlc";
@@ -29,6 +30,7 @@ export interface DatasetQualityReport {
   duplicateCount: number;
   stale: boolean;
   warnings: string[];
+  coverageEvidence?: HistoricalCoverageEvidence;
 }
 
 export interface DatasetRecord {

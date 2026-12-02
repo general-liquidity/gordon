@@ -52,6 +52,8 @@ export interface HistoricalFetchMetadata {
   marketFamily: "crypto" | "stocks";
   fetchTimeMs: number;
   fromCache: boolean;
+  /** Local observation clock. Never a claim about a vendor's earlier publication vintage. */
+  observedAt?: number;
 }
 
 export interface HistoricalFetchResult {
@@ -189,6 +191,7 @@ export async function fetchHistoricalDataRangeWithMetadata(
       marketFamily,
       fetchTimeMs: result.fetchTimeMs,
       fromCache: result.fromCache,
+      observedAt: Date.now(),
     },
   };
 }

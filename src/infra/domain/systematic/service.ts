@@ -10,6 +10,7 @@ import {
 import type { BacktestMetrics, BacktestResult, OHLC, Trade } from "../../../backtest/types.ts";
 import { walkForwardTest } from "../../../backtest/analysis/walk-forward.ts";
 import type { BacktestStrategy } from "./backtest-strategy.ts";
+import { assessHistoricalCoverage, type TradingSessionSchedule } from "./historical-coverage.ts";
 import type { Exchange } from "../../exchange/types.ts";
 import { backfillOHLCV } from "../../data/backfill.ts";
 import { readCandles, type CachedCandle } from "../../data/ohlcvCache.ts";
@@ -73,6 +74,7 @@ export interface ProcessSystematicBacktestInput {
   candles: OHLC[];
   backtestResult: BacktestResult;
   fetchMetadata: HistoricalFetchMetadata;
+  sessionSchedule?: TradingSessionSchedule;
   config?: GordonConfig;
   parameterRanges?: Record<string, number[]>;
   hypothesis?: string;
@@ -472,7 +474,8 @@ export function buildValidationGates(params: {
     : 0;
   const biasScore = params.biasDiagnostics?.score ?? 0;
   const availability: Record<string, boolean> = {
-    dataset_quality: Number.isFinite(qualityScore),
+    dataset_quality: Number.isFinite(qualityScore) &&
+      params.quality.coverageEvidence?.state !== "unavailable",
     minimum_trades: Number.isFinite(params.metrics.totalTrades),
     risk_adjusted_return: Number.isFinite(params.metrics.sharpeRatio),
     drawdown_control: Number.isFinite(params.metrics.maxDrawdown),
@@ -485,9 +488,12 @@ export function buildValidationGates(params: {
   const gates = [
     {
       name: "dataset_quality",
-      passed: qualityScore >= 70,
+      passed: qualityScore >= 70 &&
+        (!params.quality.coverageEvidence || params.quality.coverageEvidence.state === "complete"),
       score: qualityScore,
-      detail: `Quality ${qualityScore.toFixed(1)}/100 with ${params.quality.coveragePercent.toFixed(1)}% coverage.`,
+      detail: `Quality ${qualityScore.toFixed(1)}/100 with ${params.quality.coveragePercent.toFixed(1)}% coverage.` +
+        (params.quality.coverageEvidence ? " " + params.quality.coverageEvidence.state + " schedule evidence: " +
+          (params.quality.coverageEvidence.reasons.join(", ") || "all scheduled bars present") : ""),
     },
     {
       name: "minimum_trades",
@@ -695,6 +701,27 @@ export async function processSystematicBacktest(
     input.fetchMetadata.startTime,
     input.fetchMetadata.endTime,
   );
+  const coverage = assessHistoricalCoverage(
+    input.candles,
+    input.fetchMetadata,
+    input.fetchMetadata.observedAt ?? Date.parse(timestamp),
+    input.sessionSchedule,
+  );
+  quality.coverageEvidence = coverage;
+  if (coverage.expected > 0) {
+    quality.expectedCandles = coverage.expected;
+    quality.coveragePercent = (1 - coverage.missing / coverage.expected) * 100;
+    quality.gapCount = coverage.missing;
+    quality.duplicateCount = coverage.duplicates;
+    quality.stale = false;  // A sealed historical window need not be recent.
+    quality.warnings = coverage.reasons;
+    quality.qualityScore = clamp(
+      quality.coveragePercent - (coverage.duplicates + coverage.malformed) * 8 -
+        (coverage.missing + coverage.unexpected) * 4, 0, 100,
+    );
+  } else {
+    quality.warnings.push(...coverage.reasons);
+  }
 
   const datasetId = `${input.fetchMetadata.sourceId}:${input.fetchMetadata.symbol}:${input.fetchMetadata.timeframe}:${input.fetchMetadata.startTime}:${input.fetchMetadata.endTime}`;
   const dataset: DatasetRecord = {
@@ -734,6 +761,7 @@ export async function processSystematicBacktest(
         sourceId: dataset.sourceId,
         sourceKind: dataset.sourceKind,
         marketFamily: dataset.marketFamily,
+        coverageEvidence: coverage,
       },
     };
     saveDatasetSnapshot(snapshot, input.candles);

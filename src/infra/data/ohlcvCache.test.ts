@@ -1,7 +1,8 @@
-import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
   upsertCandles,
   readCandles,
+  readCandleVintage,
   countCachedCandles,
   pruneCacheBefore,
   _resetCacheForTests,
@@ -58,6 +59,33 @@ afterAll(() => {
     safeUnlink(path);
     safeUnlink(`${path}-wal`);
     safeUnlink(`${path}-shm`);
+  }
+});
+
+test("local vintage preserves earlier data, later revisions and repaired closes", () => {
+  const first = bar(60_000, 100);
+  const revised = bar(60_000, 101);
+  const now = spyOn(Date, "now");
+  try {
+    now.mockReturnValue(100_000);
+    upsertCandles("fixture", "BTC/USDT", "1m", [first]);
+    expect(readCandleVintage("fixture", "BTC/USDT", "1m", 100_000, 10)).toEqual([]);
+    now.mockReturnValue(130_000);
+    upsertCandles("fixture", "BTC/USDT", "1m", [first]);
+    now.mockReturnValue(150_000);
+    upsertCandles("fixture", "BTC/USDT", "1m", [revised]);
+    expect(readCandleVintage("fixture", "BTC/USDT", "1m", 130_000, 10)[0])
+      .toMatchObject({ close: first.close, observedAt: 130_000 });
+    expect(readCandleVintage("fixture", "BTC/USDT", "1m", 150_000, 10)[0])
+      .toMatchObject({ close: revised.close, observedAt: 150_000 });
+    now.mockReturnValue(180_000);
+    upsertCandles("fixture", "BTC/USDT", "1m", [first]);
+    expect(readCandleVintage("fixture", "BTC/USDT", "1m", 180_000, 10)[0])
+      .toMatchObject({ close: first.close, observedAt: 180_000 });
+    expect(readCandles("fixture", "BTC/USDT", "1m")[0]?.close).toBe(first.close);
+    expect(readCandleVintage("other", "BTC/USDT", "1m", 180_000, 10)).toEqual([]);
+  } finally {
+    now.mockRestore();
   }
 });
 
