@@ -64,6 +64,8 @@ export interface BacktestExperiment {
   };
   /** Optional pointer to the full backtest result id if saved elsewhere. */
   backtestResultId?: string;
+  /** Content identity for journal entries that provide qualification evidence. */
+  evidenceDigest?: string;
 }
 
 // ============================================================================
@@ -131,8 +133,10 @@ export interface ListExperimentsOptions {
  * Read recent experiments from the journal. Returns newest-first. Streams the
  * file line by line to keep memory bounded even for large journals.
  */
-export function listExperiments(options: ListExperimentsOptions = {}): BacktestExperiment[] {
-  const path = getJournalPath();
+export function listExperiments(
+  options: ListExperimentsOptions = {},
+  path = getJournalPath(),
+): BacktestExperiment[] {
   if (!existsSync(path)) return [];
 
   try {

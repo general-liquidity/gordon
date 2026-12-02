@@ -643,6 +643,7 @@ export async function executeHistoricalBacktest(
       strategyId,
       strategyName: strategy.name,
       strategy,
+      strategyIdentity: identity,
       candles: ohlcData,
       backtestResult: result,
       fetchMetadata: metadata,

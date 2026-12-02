@@ -28,6 +28,7 @@ import {
   recordSystematicOverride,
 } from "../../../../domain/systematic/index.ts";
 import { getGordonContext, type MastraExecutionContext } from "../../types.ts";
+import { verifySystematicValidation } from "../../../../domain/systematic/validation-evidence.ts";
 
 const logger = createModuleLogger("runtime-tools");
 
@@ -114,6 +115,7 @@ export const deployStrategyTool = createTool({
       .string()
       .optional()
       .describe("Reason for overriding systematic deployment gates in semi-systematic mode"),
+    validation_id: z.string().optional().describe("Explicit versioned validation receipt for the deployment target."),
   }),
   outputSchema: z.object({
     success: z.boolean(),
@@ -132,6 +134,7 @@ export const deployStrategyTool = createTool({
       max_daily_trades,
       max_loss_percent,
       override_reason,
+      validation_id,
     },
     execContext?: MastraExecutionContext,
   ) => {
@@ -144,25 +147,34 @@ export const deployStrategyTool = createTool({
       const systematicStatus = getSystematicStrategyStatus(playbook_name);
       const profile = systematicStatus.profile;
 
-      if (executionMode === "strict_systematic") {
-        if (!profile?.liveEligible) {
-          const reason = profile
-            ? `Strategy ${playbook_name} is not live-eligible under strict systematic mode.`
-            : `Strategy ${playbook_name} has no systematic validation profile yet.`;
-          getAuditLogger(actor).blocked(
-            "SYSTEMATIC_PROMOTION",
-            { strategyId: playbook_name, targetStatus },
-            reason,
-          );
-          return { success: false, error: reason };
+      let validationRefusal: string | undefined;
+      if (executionMode !== "assisted") {
+        if (!validation_id) {
+          validationRefusal = "An explicit versioned validation_id is required for systematic deployment.";
+        } else {
+          const verified = await verifySystematicValidation(playbook_name, validation_id, config);
+          // The historical strategy engine audits built-in recipes and saved DSL. The deployed
+          // Markdown playbook is a different executable target even when their names match.
+          validationRefusal = verified.ok
+            ? "This receipt covers a historical strategy, not the exact deployable Markdown playbook. It is review evidence only."
+            : verified.error;
         }
       }
 
-      if (executionMode === "semi_systematic" && !profile?.liveEligible) {
+      if (executionMode === "strict_systematic" && validationRefusal) {
+        getAuditLogger(actor).blocked(
+          "SYSTEMATIC_PROMOTION",
+          { strategyId: playbook_name, targetStatus, validationId: validation_id ?? null },
+          validationRefusal,
+        );
+        return { success: false, error: validationRefusal };
+      }
+
+      if (executionMode === "semi_systematic" && validationRefusal) {
         if (!override_reason?.trim()) {
           return {
             success: false,
-            error: `Strategy ${playbook_name} is not validated for ${targetStatus}. Provide override_reason to proceed in semi-systematic mode.`,
+            error: validationRefusal + " Provide override_reason to proceed in semi-systematic mode.",
           };
         }
 
@@ -173,7 +185,7 @@ export const deployStrategyTool = createTool({
         });
         getAuditLogger(actor).record(
           "SYSTEMATIC_OVERRIDE",
-          { strategyId: playbook_name, targetStatus, overrideReason: override_reason },
+          { strategyId: playbook_name, targetStatus, overrideReason: override_reason, validationRefusal },
           "SUCCESS",
         );
       }

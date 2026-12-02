@@ -3,14 +3,23 @@ import { v4 as uuidv4 } from "uuid";
 import type { GordonConfig } from "../../../types/index.ts";
 import type { HistoricalFetchMetadata } from "../../../backtest/data/historical.ts";
 import { runMonteCarloSimulation } from "../../../backtest/analysis/monte-carlo.ts";
+import { DEFAULT_VERDICT_THRESHOLDS, computeVerdict } from "../../../backtest/analysis/verdict.ts";
+import { recordExperiment, summarizeMetrics } from "../../../backtest/persistence/experimentJournal.ts";
 import {
   detectOverfitting,
   type OptimizationEntry,
 } from "../../../backtest/optimization/overfitting.ts";
 import type { BacktestMetrics, BacktestResult, OHLC, Trade } from "../../../backtest/types.ts";
 import { walkForwardTest } from "../../../backtest/analysis/walk-forward.ts";
-import type { BacktestStrategy } from "./backtest-strategy.ts";
+import type { BacktestStrategy, BacktestStrategyIdentity } from "./backtest-strategy.ts";
 import { assessHistoricalCoverage, type TradingSessionSchedule } from "./historical-coverage.ts";
+import {
+  backtestBuildDigest,
+  backtestCandleDigest,
+  backtestResultDigest,
+  digestBacktestEvidence,
+} from "../../data/backtestReplay.ts";
+import { systematicPolicyDigest, validationJournalDigest } from "./validation-evidence.ts";
 import type { Exchange } from "../../exchange/types.ts";
 import { backfillOHLCV } from "../../data/backfill.ts";
 import { readCandles, type CachedCandle } from "../../data/ohlcvCache.ts";
@@ -45,6 +54,7 @@ import type {
   StrategyPortfolioEntry,
   StrategyPortfolioSummary,
   SystematicStrategyProfile,
+  SystematicValidationEvidence,
   SystematicValidationSummary,
   ValidationGateResult,
 } from "./types.ts";
@@ -71,6 +81,7 @@ export interface ProcessSystematicBacktestInput {
   strategyId: string;
   strategyName: string;
   strategy?: BacktestStrategy;
+  strategyIdentity?: BacktestStrategyIdentity;
   candles: OHLC[];
   backtestResult: BacktestResult;
   fetchMetadata: HistoricalFetchMetadata;
@@ -775,6 +786,14 @@ export async function processSystematicBacktest(
         numWindows: 3,
         parameterRanges: input.parameterRanges ?? {},
         optimizeFor: "sharpeRatio",
+        backtestParams: {
+          initialCapital: input.backtestResult.config.initialCapital,
+          commissionRate: input.backtestResult.config.feePercent / 100,
+          slippageRate: input.backtestResult.config.slippagePercent / 100,
+          executionLagBars: realism.executionLagBars,
+          spreadRate: realism.spreadBps / 10_000,
+          marketImpactRate: realism.marketImpactBps / 10_000,
+        },
       });
     } catch (error) {
       logger.warn("Walk-forward validation skipped", {
@@ -792,6 +811,7 @@ export async function processSystematicBacktest(
         {
           iterations: 250,
           initialCapital: input.backtestResult.metrics.initialValue,
+          seed: 1,
         },
       );
     } catch (error) {
@@ -839,6 +859,53 @@ export async function processSystematicBacktest(
     datasetSnapshotId: snapshot?.snapshotId,
     backtestResultId: input.backtestResult.id,
   });
+  try {
+    if (!snapshot || !input.strategyIdentity || input.strategyIdentity.id !== input.strategyId) {
+      throw new Error("Unbound strategy or no retained dataset snapshot");
+    }
+    const body: Omit<SystematicValidationEvidence, "journalId"> = {
+      version: 1,
+      kind: "strategy_backtest",
+      strategyDigest: digestBacktestEvidence(input.strategyIdentity),
+      buildDigest: await backtestBuildDigest(),
+      policyDigest: systematicPolicyDigest(input.config),
+      datasetSnapshotId: snapshot.snapshotId,
+      candleDigest: backtestCandleDigest(input.candles),
+      backtestResultId: input.backtestResult.id,
+      resultDigest: backtestResultDigest(input.backtestResult),
+    };
+    validation.gates.push({
+      name: "journal_receipt", role: "required", outcome: "pass", passed: true,
+      score: 100, detail: "The validation is bound to an appended research journal entry.",
+    });
+    const verdict = computeVerdict(input.backtestResult.metrics, DEFAULT_VERDICT_THRESHOLDS,
+      input.backtestResult.config.days);
+    const receipt = recordExperiment({
+      strategyId: input.strategyId,
+      symbol: input.fetchMetadata.symbol,
+      timeframe: input.fetchMetadata.timeframe,
+      days: input.backtestResult.config.days,
+      hypothesis: input.hypothesis ?? "Systematic historical validation.",
+      verdict: verdict.verdict,
+      verdictLine: verdict.verdictLine,
+      violations: verdict.violations,
+      metricsSummary: summarizeMetrics(input.backtestResult.metrics),
+      backtestResultId: input.backtestResult.id,
+      evidenceDigest: validationJournalDigest(validation, body),
+    });
+    validation.evidence = { ...body, journalId: receipt.id };
+  } catch (error) {
+    validation.gates = validation.gates.filter((gate) => gate.name !== "journal_receipt");
+    validation.gates.push({
+      name: "journal_receipt", role: "required", outcome: "unavailable", passed: false,
+      score: 0, detail: "Could not write validation evidence to the research journal.",
+    });
+    if (validation.status === "passed") validation.status = "warning";
+    validation.liveEligible = false;
+    logger.warn("Systematic validation journal receipt unavailable", {
+      strategyId: input.strategyId, error: error instanceof Error ? error.message : String(error),
+    });
+  }
   saveValidationRun(validation);
   saveStrategyLifecycleEvent({
     eventId: uuidv4(),

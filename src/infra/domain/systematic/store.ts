@@ -146,6 +146,11 @@ export function initSystematicTables(): void {
   } catch {
     // Column already exists.
   }
+  try {
+    db.run("ALTER TABLE systematic_validation_runs ADD COLUMN evidence_json TEXT");
+  } catch {
+    // Column already exists.
+  }
   logger.info("Systematic trading tables initialized");
 }
 
@@ -323,8 +328,8 @@ export function saveValidationRun(
     INSERT OR REPLACE INTO systematic_validation_runs (
       validation_id, strategy_id, strategy_name, dataset_id, dataset_snapshot_id, backtest_result_id,
       market_family, status, score, live_eligible, gates_json, walk_forward_json, monte_carlo_json,
-      overfitting_json, bias_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      overfitting_json, bias_json, created_at, evidence_json
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     record.validationId,
     record.strategyId,
@@ -342,6 +347,7 @@ export function saveValidationRun(
     record.overfittingSummary ? JSON.stringify(record.overfittingSummary) : null,
     record.biasDiagnostics ? JSON.stringify(record.biasDiagnostics) : null,
     record.createdAt,
+    record.evidence ? JSON.stringify(record.evidence) : null,
   );
 }
 
@@ -525,6 +531,7 @@ export function getLatestValidationForStrategy(
     monteCarloSummary: row.monte_carlo_json ? JSON.parse(String(row.monte_carlo_json)) : undefined,
     overfittingSummary: row.overfitting_json ? JSON.parse(String(row.overfitting_json)) : undefined,
     biasDiagnostics: row.bias_json ? JSON.parse(String(row.bias_json)) : undefined,
+    evidence: row.evidence_json ? JSON.parse(String(row.evidence_json)) : undefined,
     createdAt: String(row.created_at),
   };
 }
@@ -553,6 +560,7 @@ export function getValidationRun(validationId: string): SystematicValidationSumm
     monteCarloSummary: row.monte_carlo_json ? JSON.parse(String(row.monte_carlo_json)) : undefined,
     overfittingSummary: row.overfitting_json ? JSON.parse(String(row.overfitting_json)) : undefined,
     biasDiagnostics: row.bias_json ? JSON.parse(String(row.bias_json)) : undefined,
+    evidence: row.evidence_json ? JSON.parse(String(row.evidence_json)) : undefined,
     createdAt: String(row.created_at),
   };
 }

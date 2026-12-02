@@ -111,7 +111,21 @@ export interface SystematicValidationSummary {
     isLikelyOverfit: boolean;
   };
   biasDiagnostics?: BiasDiagnosticSummary;
+  evidence?: SystematicValidationEvidence;
   createdAt: string;
+}
+
+export interface SystematicValidationEvidence {
+  version: 1;
+  kind: "strategy_backtest";
+  strategyDigest: string;
+  buildDigest: string;
+  policyDigest: string;
+  datasetSnapshotId: string;
+  candleDigest: string;
+  backtestResultId: string;
+  resultDigest: string;
+  journalId: string;
 }
 
 export interface ResearchExperimentRecord {
