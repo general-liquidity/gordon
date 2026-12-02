@@ -4,7 +4,10 @@ import type { GordonConfig } from "../../../types/index.ts";
 import type { HistoricalFetchMetadata } from "../../../backtest/data/historical.ts";
 import { runMonteCarloSimulation } from "../../../backtest/analysis/monte-carlo.ts";
 import { DEFAULT_VERDICT_THRESHOLDS, computeVerdict } from "../../../backtest/analysis/verdict.ts";
-import { recordExperiment, summarizeMetrics } from "../../../backtest/persistence/experimentJournal.ts";
+import {
+  recordExperiment,
+  summarizeMetrics,
+} from "../../../backtest/persistence/experimentJournal.ts";
 import {
   detectOverfitting,
   type OptimizationEntry,
@@ -24,6 +27,7 @@ import type { Exchange } from "../../exchange/types.ts";
 import { backfillOHLCV } from "../../data/backfill.ts";
 import { readCandles, type CachedCandle } from "../../data/ohlcvCache.ts";
 import { createModuleLogger } from "../../logger/index.ts";
+import { loadOperatorCalendar } from "./operator-calendar.ts";
 import {
   getDatasetRecord,
   getDatasetSnapshot,
@@ -485,8 +489,8 @@ export function buildValidationGates(params: {
     : 0;
   const biasScore = params.biasDiagnostics?.score ?? 0;
   const availability: Record<string, boolean> = {
-    dataset_quality: Number.isFinite(qualityScore) &&
-      params.quality.coverageEvidence?.state !== "unavailable",
+    dataset_quality:
+      Number.isFinite(qualityScore) && params.quality.coverageEvidence?.state !== "unavailable",
     minimum_trades: Number.isFinite(params.metrics.totalTrades),
     risk_adjusted_return: Number.isFinite(params.metrics.sharpeRatio),
     drawdown_control: Number.isFinite(params.metrics.maxDrawdown),
@@ -499,12 +503,18 @@ export function buildValidationGates(params: {
   const gates = [
     {
       name: "dataset_quality",
-      passed: qualityScore >= 70 &&
+      passed:
+        qualityScore >= 70 &&
         (!params.quality.coverageEvidence || params.quality.coverageEvidence.state === "complete"),
       score: qualityScore,
-      detail: `Quality ${qualityScore.toFixed(1)}/100 with ${params.quality.coveragePercent.toFixed(1)}% coverage.` +
-        (params.quality.coverageEvidence ? " " + params.quality.coverageEvidence.state + " schedule evidence: " +
-          (params.quality.coverageEvidence.reasons.join(", ") || "all scheduled bars present") : ""),
+      detail:
+        `Quality ${qualityScore.toFixed(1)}/100 with ${params.quality.coveragePercent.toFixed(1)}% coverage.` +
+        (params.quality.coverageEvidence
+          ? " " +
+            params.quality.coverageEvidence.state +
+            " schedule evidence: " +
+            (params.quality.coverageEvidence.reasons.join(", ") || "all scheduled bars present")
+          : ""),
     },
     {
       name: "minimum_trades",
@@ -716,7 +726,8 @@ export async function processSystematicBacktest(
     input.candles,
     input.fetchMetadata,
     input.fetchMetadata.observedAt ?? Date.parse(timestamp),
-    input.sessionSchedule,
+    input.sessionSchedule ??
+      loadOperatorCalendar(input.config?.systematic?.stockSessionCalendar, input.fetchMetadata),
   );
   quality.coverageEvidence = coverage;
   if (coverage.expected > 0) {
@@ -724,11 +735,14 @@ export async function processSystematicBacktest(
     quality.coveragePercent = (1 - coverage.missing / coverage.expected) * 100;
     quality.gapCount = coverage.missing;
     quality.duplicateCount = coverage.duplicates;
-    quality.stale = false;  // A sealed historical window need not be recent.
+    quality.stale = false; // A sealed historical window need not be recent.
     quality.warnings = coverage.reasons;
     quality.qualityScore = clamp(
-      quality.coveragePercent - (coverage.duplicates + coverage.malformed) * 8 -
-        (coverage.missing + coverage.unexpected) * 4, 0, 100,
+      quality.coveragePercent -
+        (coverage.duplicates + coverage.malformed) * 8 -
+        (coverage.missing + coverage.unexpected) * 4,
+      0,
+      100,
     );
   } else {
     quality.warnings.push(...coverage.reasons);
@@ -875,11 +889,18 @@ export async function processSystematicBacktest(
       resultDigest: backtestResultDigest(input.backtestResult),
     };
     validation.gates.push({
-      name: "journal_receipt", role: "required", outcome: "pass", passed: true,
-      score: 100, detail: "The validation is bound to an appended research journal entry.",
+      name: "journal_receipt",
+      role: "required",
+      outcome: "pass",
+      passed: true,
+      score: 100,
+      detail: "The validation is bound to an appended research journal entry.",
     });
-    const verdict = computeVerdict(input.backtestResult.metrics, DEFAULT_VERDICT_THRESHOLDS,
-      input.backtestResult.config.days);
+    const verdict = computeVerdict(
+      input.backtestResult.metrics,
+      DEFAULT_VERDICT_THRESHOLDS,
+      input.backtestResult.config.days,
+    );
     const receipt = recordExperiment({
       strategyId: input.strategyId,
       symbol: input.fetchMetadata.symbol,
@@ -897,13 +918,18 @@ export async function processSystematicBacktest(
   } catch (error) {
     validation.gates = validation.gates.filter((gate) => gate.name !== "journal_receipt");
     validation.gates.push({
-      name: "journal_receipt", role: "required", outcome: "unavailable", passed: false,
-      score: 0, detail: "Could not write validation evidence to the research journal.",
+      name: "journal_receipt",
+      role: "required",
+      outcome: "unavailable",
+      passed: false,
+      score: 0,
+      detail: "Could not write validation evidence to the research journal.",
     });
     if (validation.status === "passed") validation.status = "warning";
     validation.liveEligible = false;
     logger.warn("Systematic validation journal receipt unavailable", {
-      strategyId: input.strategyId, error: error instanceof Error ? error.message : String(error),
+      strategyId: input.strategyId,
+      error: error instanceof Error ? error.message : String(error),
     });
   }
   saveValidationRun(validation);

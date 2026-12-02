@@ -184,6 +184,22 @@ data, and a stored-result read. It uses a scripted model and data source and
 reports bytes and local elapsed time. Paid-model quality, provider cache hits,
 and spend are not measured by this rehearsal.
 
+### Point-in-time history and stock calendars
+
+The local history cache preserves observed candle revisions. An `asOf` read
+returns the newest eligible observation Gordon had recorded by the cutoff,
+not an independently verified vendor publication vintage.
+
+For regular-session intraday stock coverage, the operator can configure
+`systematic.stockSessionCalendar` with an absolute local `path` and the
+file's lowercase hexadecimal `sha256`. The JSON uses format
+`gordon.stock-session-calendar/1` and contains the exact `feedId`, eligible
+`symbols`, and a `schedule` with `calendarId`, `version`, `coveredFrom`,
+`coveredThrough`, and ordered `regularSessions` rows with `open` and `close`.
+All times are UTC epoch milliseconds. Gordon does not ship a vendor calendar
+or use one supplied as agent tool input. Missing, changed, or mismatched
+files leave coverage unavailable for qualification.
+
 ## External hooks
 
 Operator-defined lifecycle hooks are opt-in:

@@ -219,6 +219,9 @@ export const SystematicTradingConfigSchema = z.object({
   minTradesForPromotion: z.number().int().min(1).default(30),
   minValidationScore: z.number().min(0).max(100).default(60),
   autoSnapshotDatasets: z.boolean().default(true),
+  stockSessionCalendar: z
+    .object({ path: z.string().min(1), sha256: z.string().regex(/^[a-f0-9]{64}$/) })
+    .optional(),
   autoCreateResearchExperiments: z.boolean().default(true),
   simulationRealism: z
     .object({
