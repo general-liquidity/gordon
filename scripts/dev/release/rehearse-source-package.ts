@@ -1,11 +1,22 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 
 import { assertGordonVersionOutput } from "./release-matrix.ts";
 
 const root = resolve(import.meta.dir, "..", "..", "..");
-const version = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8")).version as string;
+const { name, version } = JSON.parse(readFileSync(resolve(root, "package.json"), "utf8")) as {
+  name: string;
+  version: string;
+};
 const fixture = mkdtempSync(join(tmpdir(), "gordon-packed-source-"));
 const packDir = resolve(fixture, "pack");
 const hostileCwd = resolve(fixture, "hostile-cwd");
@@ -36,9 +47,22 @@ try {
     root,
   );
   if (packed.exitCode !== 0) throw new Error(`npm pack failed: ${packed.stderr}`);
-  const manifest = JSON.parse(packed.stdout) as Array<{ filename: string }>;
-  const archive = resolve(packDir, manifest[0]?.filename ?? "");
-  if (!existsSync(archive)) throw new Error("npm pack did not produce its reported archive");
+  const parsed = JSON.parse(packed.stdout);
+  const manifest = Array.isArray(parsed)
+    ? parsed.find((entry) => entry?.name === name)
+    : parsed?.[name];
+  const filename = manifest?.filename;
+  if (
+    typeof filename !== "string" ||
+    basename(filename) !== filename ||
+    !filename.endsWith(".tgz")
+  ) {
+    throw new Error(`npm pack did not report a tarball for ${name}`);
+  }
+  const archive = resolve(packDir, filename);
+  if (!existsSync(archive) || !statSync(archive).isFile()) {
+    throw new Error("npm pack did not produce its reported archive");
+  }
   const extracted = run(["tar", "-xzf", archive, "-C", packDir], root);
   if (extracted.exitCode !== 0) throw new Error(`tar extraction failed: ${extracted.stderr}`);
 

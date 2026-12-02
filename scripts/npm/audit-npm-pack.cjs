@@ -52,7 +52,7 @@ const EXPECTED_PATTERNS = [/^package\.json$/, /^README(\.md)?$/i, /^LICEN[CS]E(\
 
 let output;
 try {
-  output = execSync("npm pack --dry-run --json", {
+  output = execSync("npm pack --dry-run --json --ignore-scripts", {
     cwd: NPM_DIR,
     encoding: "utf-8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -63,15 +63,9 @@ try {
   process.exit(1);
 }
 
-// npm pack's prepack hook writes to stdout before the JSON payload,
-// so strip everything up to the first '[' before parsing.
-let jsonStart = output.indexOf("[");
-if (jsonStart === -1) jsonStart = output.indexOf("{");
-const jsonText = jsonStart >= 0 ? output.slice(jsonStart) : output;
-
 let parsed;
 try {
-  parsed = JSON.parse(jsonText);
+  parsed = JSON.parse(output);
 } catch (err) {
   console.error("[audit-npm-pack] failed to parse npm pack output");
   console.error(err.message);
@@ -80,9 +74,11 @@ try {
   process.exit(1);
 }
 
-// npm pack --dry-run --json returns an array of package objects
-const pkg = Array.isArray(parsed) ? parsed[0] : parsed;
-if (!pkg?.files) {
+const packageName = JSON.parse(fs.readFileSync(path.join(NPM_DIR, "package.json"), "utf8")).name;
+const pkg = Array.isArray(parsed)
+  ? parsed.find((entry) => entry?.name === packageName)
+  : parsed?.[packageName];
+if (!Array.isArray(pkg?.files)) {
   console.error("[audit-npm-pack] no files reported by npm pack");
   process.exit(1);
 }

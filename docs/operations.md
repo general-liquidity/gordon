@@ -149,6 +149,41 @@ export GORDON_TELEMETRY_DISABLED=1
 
 Gordon records structured logs and audit evidence locally. The OpenTelemetry hooks do not collect or export spans.
 
+### Dependency and release verification
+
+`bun.lock` and the Bun version in `package.json` define the canonical source
+build and release-rehearsal dependency tree. Use
+`bun install --frozen-lockfile` from a clean source checkout. The npm lock is
+for source-install compatibility, not the release build tree. Rehearsal
+checks it separately and verifies that the two locks resolve the same direct
+runtime dependencies. Transitive layouts may differ between the installers.
+
+Verify the locked manifests with
+`bun scripts/dev/checks/check-runtime-lock-parity.ts`. After a build, run
+`bun scripts/dev/release/rehearse-source-package.ts` to smoke-test the packed
+main, ACP, and MCP launchers from a separate directory without publishing.
+
+### Research tool profile
+
+Set `GORDON_TOOL_TIER=research` before starting Gordon to expose seven
+research and evidence tools to the main agent. This omits execution tools,
+agent delegation, and MCP tools from model requests. It does not change
+permissions on direct operator commands or enable access to a data source.
+`hot` keeps the wider standard workflow and omits specialist integrations,
+while `all` is the default.
+
+The narrower profiles keep `read_offloaded_result` so old evidence references
+remain usable. Gordon compresses oversized historical research results in the
+provider request and keeps a redacted recovery artifact. It keeps recent
+results and execution records intact. Resuming a turn restores progress, not
+consent. Check the last completed tool result before retrying anything.
+
+`bun scripts/dev/harness/rehearse-research-profile.ts` compares the actual
+provider request schemas and control artifacts for a measured quote, missing
+data, and a stored-result read. It uses a scripted model and data source and
+reports bytes and local elapsed time. Paid-model quality, provider cache hits,
+and spend are not measured by this rehearsal.
+
 ## External hooks
 
 Operator-defined lifecycle hooks are opt-in:

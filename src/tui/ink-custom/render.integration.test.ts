@@ -101,6 +101,11 @@ describe("render() integration", () => {
       // interleaving / cursor desync visible on mount). Tests now set the
       // explicit opt-in flag.
       process.env.GORDON_CUSTOM_RENDER = "1";
+      // The fake TTY exercises the custom pipeline regardless of the host shell.
+      process.env.TERM = "xterm-256color";
+      delete process.env.TMUX;
+      delete process.env.STY;
+      for (const key of screenReaderVars) delete process.env[key];
     });
 
     test("mounts and writes expected text to stdout", () => {

@@ -142,9 +142,8 @@ function selfTest() {
 // ============================================================================
 
 function getWouldBePublishedFiles(wrapperDir) {
-  // `npm pack --dry-run --json` returns an array of pack manifests with
-  // a `files` array of { path, size, mode }. We use that as the
-  // authoritative list of what would ship.
+  // npm 11 and 12 differ on the outer JSON shape. The manifest's `files`
+  // array is the authoritative list of what would ship.
   let stdout;
   try {
     // execSync (shell-based) so Windows .cmd shims for npm resolve
@@ -175,11 +174,17 @@ function getWouldBePublishedFiles(wrapperDir) {
     console.error(`audit-npm-pack-content: npm pack output was not JSON: ${err.message}`);
     process.exit(2);
   }
-  if (!Array.isArray(parsed) || parsed.length === 0 || !Array.isArray(parsed[0].files)) {
+  const packageName = JSON.parse(
+    fs.readFileSync(path.join(wrapperDir, "package.json"), "utf8"),
+  ).name;
+  const manifest = Array.isArray(parsed)
+    ? parsed.find((entry) => entry?.name === packageName)
+    : parsed?.[packageName];
+  if (!Array.isArray(manifest?.files)) {
     console.error("audit-npm-pack-content: npm pack output had unexpected shape.");
     process.exit(2);
   }
-  return parsed[0].files;
+  return manifest.files;
 }
 
 function scanFile(absPath, relPath) {

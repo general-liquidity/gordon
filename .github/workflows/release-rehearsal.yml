@@ -23,7 +23,14 @@ jobs:
         with:
           bun-version: 1.3.7
       - name: Validate npm lockfile
-        run: npm ci --ignore-scripts
+        # npm source-install compatibility in its own tree. The subsequent
+        # Bun build must not inherit npm's node_modules.
+        run: |
+          npm_fixture=$(mktemp -d)
+          cp package.json package-lock.json "$npm_fixture/"
+          npm ci --ignore-scripts --prefix "$npm_fixture"
+      - name: Check direct runtime dependency parity
+        run: bun scripts/dev/checks/check-runtime-lock-parity.ts
       - name: Validate frozen Bun lockfile
         run: bun install --frozen-lockfile
       - name: Patch Bun-incompatible dependencies
@@ -34,6 +41,8 @@ jobs:
         run: bun run check:test-shards
       - name: Verify public documentation
         run: bun run check:docs
+      - name: Compare research profiles with offline evidence
+        run: bun scripts/dev/harness/rehearse-research-profile.ts
       - name: Run every release test shard in a fresh process
         run: bun scripts/dev/release/rehearse-test-shards.ts
       - name: Typecheck
