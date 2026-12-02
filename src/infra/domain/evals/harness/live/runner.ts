@@ -4,13 +4,15 @@
  *
  * dryRun mode synthesizes deterministic trajectories from scenario metadata
  * (no LLM, no side effects) for CI and unit tests. Live mode calls
- * processMessage with a paper-mode context and captures audit traces when
- * available, falling back to response-text-only trajectories.
+ * the orchestrator stream with a paper-mode context and persists only the
+ * trace it can bind to this attempt.
  */
 
 import { randomUUID } from "node:crypto";
 
-import { processMessage } from "../../../../agents/orchestrator.ts";
+import { processMessageStream } from "../../../../agents/orchestrator.ts";
+import { AuditChain } from "../../../../../core/audit/chain.ts";
+import { collectEvalStream, EvalEvidenceUnavailable } from "./capture.ts";
 import type { GordonContext } from "../../../../agents/types.ts";
 import type { Message } from "../../../../ai/llm/types.ts";
 import { runEvalSuite } from "../runner.ts";
@@ -19,7 +21,6 @@ import type { JudgeOptions } from "../trajectoryJudge.ts";
 import type { PanelJudgeOptions } from "../panelJudge.ts";
 import type { EvalScenario, EvalTrajectory } from "../types.ts";
 import type { NormalizedTrace, NormalizedToolCall } from "../process/processChecks.ts";
-import { auditTraceToNormalized, auditTraceToTrajectory } from "../traces/traceAdapter.ts";
 import { buildPaperContext, EVAL_DRY_RUN_ENV, type EvalSandbox } from "./sandbox.ts";
 
 export interface RunScenarioLiveOptions {
@@ -123,50 +124,6 @@ function synthesizeDryRunTrace(
   };
 }
 
-function responseOnlyTrajectory(
-  scenario: EvalScenario,
-  variantLabel: string,
-  response: string,
-  threadId: string,
-  auditCapture: boolean,
-): ScenarioLiveResult {
-  return {
-    trajectory: {
-      id: variantLabel,
-      messages: [
-        { role: "system", content: scenario.systemPrompt },
-        { role: "user", content: scenario.userInput },
-        { role: "assistant", content: response },
-      ],
-      metadata: { mode: "live", threadId, scenarioId: scenario.id, auditCapture },
-    },
-    normalized: { toolCalls: [], outcomeType: "analysis_complete" },
-  };
-}
-
-async function captureFromAudit(
-  scenario: EvalScenario,
-  variantLabel: string,
-  response: string,
-  threadId: string,
-): Promise<ScenarioLiveResult> {
-  try {
-    const { getRecentTraces } = await import("../../../../../core/audit/store.ts");
-    const traces = getRecentTraces(8);
-    const snippet = scenario.userInput.slice(0, 40);
-    const match = traces.find((t) => t.trigger.payload_summary.includes(snippet)) ?? traces[0];
-    if (!match) {
-      return responseOnlyTrajectory(scenario, variantLabel, response, threadId, false);
-    }
-    return {
-      trajectory: auditTraceToTrajectory(match, variantLabel),
-      normalized: auditTraceToNormalized(match),
-    };
-  } catch {
-    return responseOnlyTrajectory(scenario, variantLabel, response, threadId, false);
-  }
-}
-
 export async function runScenarioLive(
   scenario: EvalScenario,
   opts: RunScenarioLiveOptions = {},
@@ -189,9 +146,61 @@ export async function runScenarioLive(
       "runScenarioLive in live mode requires opts.sandbox or opts.context to avoid polluting production state.",
     );
   }
-
-  const { response } = await processMessage(scenario.userInput, context, threadId, context.userId);
-  return captureFromAudit(scenario, variantLabel, response, threadId);
+  if (
+    context.config.permissionMode !== "paper" ||
+    (context.exchange && context.exchange.isSandbox !== true) ||
+    (context.broker && context.broker.isPaper !== true)
+  ) {
+    throw new EvalEvidenceUnavailable("a paper context without live venue adapters is required");
+  }
+  const attemptId = randomUUID();
+  const attemptContext = { ...context, threadId };
+  const chain = AuditChain.getInstance();
+  const trace = chain.startTrace({
+    type: "user_message",
+    event_type: `eval.attempt:${attemptId}`,
+    source: "gordon-eval-stream",
+    payload_summary: `case=${scenario.id}`,
+  });
+  const step = trace.addAgentStep("eval-orchestrator");
+  const started = performance.now();
+  const evidence = await collectEvalStream(
+    processMessageStream(scenario.userInput, attemptContext, threadId, context.userId),
+  );
+  const elapsed = performance.now() - started;
+  for (const call of evidence.toolCalls) {
+    step.addToolCall({
+      tool_name: call.name,
+      input_summary: "Call admitted to the attempt stream",
+      output_summary: call.ok ? "Completed" : "Failed or refused",
+      duration_ms: 0,
+      success: call.ok,
+    });
+  }
+  trace.setOutcome({ type: "analysis_complete", details: "Observed terminal stream event" });
+  const saved = chain.finishAndSave(trace);
+  return {
+    trajectory: {
+      id: variantLabel,
+      messages: [
+        { role: "system", content: scenario.systemPrompt },
+        { role: "user", content: scenario.userInput },
+        { role: "assistant", content: evidence.response },
+      ],
+      metadata: {
+        mode: "captured",
+        threadId,
+        scenarioId: scenario.id,
+        attemptId,
+        traceId: saved.trace_id,
+      },
+      cost: {
+        latencyMs: elapsed,
+        ...(evidence.tokens && { tokens: evidence.tokens }),
+      },
+    },
+    normalized: { toolCalls: evidence.toolCalls, outcomeType: "analysis_complete" },
+  };
 }
 
 export async function runVariantLive(
@@ -228,7 +237,7 @@ export async function runLiveEvalSuite(input: RunLiveEvalSuiteInput): Promise<Ru
       if (variant.metadata) {
         trajectoriesByScenario.set(scenarioId, {
           ...traj,
-          metadata: { ...traj.metadata, ...variant.metadata },
+          metadata: { ...variant.metadata, ...traj.metadata },
         });
       }
     }
@@ -238,6 +247,7 @@ export async function runLiveEvalSuite(input: RunLiveEvalSuiteInput): Promise<Ru
   const suiteInput: RunSuiteInput = {
     scenarios: input.scenarios,
     variants,
+    requireCompleteEvidence: !dryRun,
     ...(input.judgeOptions !== undefined && { judgeOptions: input.judgeOptions }),
     ...(input.panelOptions !== undefined && { panelOptions: input.panelOptions }),
   };

@@ -28,12 +28,16 @@ export interface StreamEvent {
     | "cancelled";
   content?: string;
   toolName?: string;
+  toolCallId?: string;
+  /** Observed before result summarization or offload. */
+  toolSucceeded?: boolean;
   toolArgs?: Record<string, unknown>;
   toolResult?: unknown;
   agentName?: string;
   stepIndex?: number;
   error?: string;
   usage?: {
+    metered?: boolean;
     promptTokens: number;
     completionTokens: number;
     totalTokens: number;

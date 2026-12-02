@@ -438,9 +438,21 @@ export async function processToolResult(
   return {
     type: "tool_call_end",
     toolName,
+    toolSucceeded: observedToolSuccess(toolResult),
     toolResult: optimizedToolResult.result,
     agentName: state.currentAgent,
   };
+}
+
+function observedToolSuccess(result: unknown): boolean {
+  if (result === undefined || result === null) return false;
+  if (typeof result === "object") {
+    const row = result as Record<string, unknown>;
+    if (row.error || row.success === false || row.ok === false || row.approved === false) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // ============================================================================

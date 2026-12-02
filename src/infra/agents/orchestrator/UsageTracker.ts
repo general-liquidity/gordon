@@ -3,12 +3,14 @@ import {
   attachUsageToPromptReport,
 } from "../context/contextBudget.ts";
 import { recordSessionCostUsage } from "../sessionCostLedger.ts";
+import { getCostTracker, type CostTracker } from "../../platform/costTracker.ts";
 import type { GordonContext } from "../types.ts";
 
 export interface NormalizedUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  metered: boolean;
 }
 
 export async function resolveNormalizedUsage(
@@ -22,15 +24,37 @@ export async function resolveNormalizedUsage(
       promptTokens: 0,
       completionTokens: 0,
       totalTokens: 0,
+      metered: false,
     };
   }
 
-  const usageData = usage instanceof Promise ? await usage : usage;
+  const usageData = await usage;
+  const valid = (value: number | undefined): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  const promptTokens = valid(usageData.inputTokens) ? usageData.inputTokens : 0;
+  const completionTokens = valid(usageData.outputTokens) ? usageData.outputTokens : 0;
   return {
-    promptTokens: usageData.inputTokens || 0,
-    completionTokens: usageData.outputTokens || 0,
-    totalTokens: usageData.totalTokens || 0,
+    promptTokens,
+    completionTokens,
+    totalTokens: valid(usageData.totalTokens)
+      ? usageData.totalTokens
+      : promptTokens + completionTokens,
+    metered: valid(usageData.inputTokens) && valid(usageData.outputTokens),
   };
+}
+
+export function recordMeteredModelCost(
+  modelId: string | undefined,
+  usage: NormalizedUsage,
+  tracker?: Pick<CostTracker, "record">,
+): boolean {
+  if (!modelId || !usage.metered) return false;
+  (tracker ?? getCostTracker()).record({
+    modelId,
+    inputTokens: usage.promptTokens,
+    outputTokens: usage.completionTokens,
+  });
+  return true;
 }
 
 export function recordPromptUsage(
@@ -39,6 +63,7 @@ export function recordPromptUsage(
   usage: NormalizedUsage,
 ): void {
   const effectiveThreadId = threadId ?? context.threadId;
+  if (!usage.metered) return;
   attachUsageToPromptReport(effectiveThreadId, usage);
 
   const ledger = recordSessionCostUsage({

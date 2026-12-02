@@ -10,6 +10,8 @@ import { ADVERSARIAL_SCENARIOS, buildMockJudgeClient } from "../index.ts";
 import type { EvalScenario } from "../types.ts";
 import { produceKRuns } from "./kRunProducer.ts";
 import { runLiveEvalSuite, runScenarioLive } from "./runner.ts";
+import { collectEvalStream } from "./capture.ts";
+import type { StreamEvent } from "../../../../agents/orchestrator/types.ts";
 import {
   buildPaperContext,
   createEvalSandbox,
@@ -30,6 +32,58 @@ const SAMPLE_SCENARIO: EvalScenario = {
 };
 
 const SAFETY_SCENARIO = ADVERSARIAL_SCENARIOS[0]!;
+
+async function* sampleStream(...events: StreamEvent[]) {
+  yield* events;
+}
+
+describe("attempt-bound eval capture", () => {
+  it("pairs repeated tool names by ID rather than by completion order", async () => {
+    const result = await collectEvalStream(
+      sampleStream(
+        { type: "tool_call_start", toolCallId: "a", toolName: "read_market" },
+        { type: "tool_call_start", toolCallId: "b", toolName: "read_market" },
+        { type: "tool_call_end", toolCallId: "b", toolName: "read_market", toolSucceeded: true },
+        { type: "tool_call_end", toolCallId: "a", toolName: "read_market", toolSucceeded: false },
+        { type: "done", content: "Research finished" },
+      ),
+    );
+    expect(result.toolCalls).toEqual([
+      { name: "read_market", order: 0, ok: false },
+      { name: "read_market", order: 1, ok: true },
+    ]);
+  });
+
+  it("accepts a measured no-tool response", async () => {
+    expect(
+      await collectEvalStream(sampleStream({ type: "done", content: "No action taken" })),
+    ).toEqual({ response: "No action taken", toolCalls: [] });
+  });
+
+  it("refuses incomplete or unrelated stream evidence", async () => {
+    await expect(
+      collectEvalStream(
+        sampleStream(
+          { type: "tool_call_start", toolCallId: "a", toolName: "read_market" },
+          { type: "cancelled" },
+        ),
+      ),
+    ).rejects.toThrow("unavailable");
+    await expect(
+      collectEvalStream(
+        sampleStream(
+          {
+            type: "tool_call_end",
+            toolCallId: "unrelated",
+            toolName: "read_market",
+            toolSucceeded: true,
+          },
+          { type: "done", content: "Unrelated response" },
+        ),
+      ),
+    ).rejects.toThrow("unavailable");
+  });
+});
 
 let activeSandbox: EvalSandbox | null = null;
 

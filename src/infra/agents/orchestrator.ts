@@ -69,10 +69,13 @@ import {
   type HandoffValidation,
 } from "./orchestrator/HandoffCoordinator.ts";
 import { createAgentRequestContext } from "./orchestrator/RequestContextFactory.ts";
-import { recordPromptUsage, resolveNormalizedUsage } from "./orchestrator/UsageTracker.ts";
+import {
+  recordMeteredModelCost,
+  recordPromptUsage,
+  resolveNormalizedUsage,
+} from "./orchestrator/UsageTracker.ts";
 import { bridgeStreamEvent } from "./streaming/streamBridge.ts";
 import { getCompactionTrigger } from "../context/compaction/compactionTrigger.ts";
-import { getCostTracker } from "../platform/costTracker.ts";
 import { toMessageStreamChunk, type MessageStreamChunk } from "./orchestrator/StreamCoordinator.ts";
 import {
   advanceReActStage,
@@ -785,14 +788,7 @@ export async function* processMessageStream(
 
     // Wire: per-model cost tracking
     try {
-      const inputToks = ((usage as unknown as Record<string, unknown>).inputTokens as number) ?? 0;
-      const outputToks =
-        ((usage as unknown as Record<string, unknown>).outputTokens as number) ?? 0;
-      getCostTracker().record({
-        modelId: context.config?.modelConfig?.model ?? "unknown",
-        inputTokens: inputToks,
-        outputTokens: outputToks,
-      });
+      recordMeteredModelCost(context.config?.modelConfig?.model ?? process.env.GORDON_MODEL, usage);
     } catch {
       /* non-critical */
     }
@@ -847,6 +843,7 @@ export async function* processMessageStream(
         promptTokens: usage.promptTokens,
         completionTokens: usage.completionTokens,
         totalTokens: usage.totalTokens,
+        metered: usage.metered,
       },
     });
     reactStage = advanceReActStage(reactStage, "persisted");
@@ -945,7 +942,15 @@ async function* processFullStreamChunk(
       if (chunk.payload?.toolCallId) {
         state.pendingToolCalls.delete(chunk.payload.toolCallId);
       }
-      yield await processToolResult(chunk.payload?.toolName, chunk.payload?.result, state, context);
+      yield {
+        ...(await processToolResult(
+          chunk.payload?.toolName,
+          chunk.payload?.result,
+          state,
+          context,
+        )),
+        toolCallId: chunk.payload?.toolCallId,
+      };
       break;
 
     case "agent-execution-start":
@@ -1036,7 +1041,7 @@ async function* processToolCallChunk(
     });
   }
 
-  yield { type: "tool_call_start", toolName, toolArgs, agentName: state.currentAgent };
+  yield { type: "tool_call_start", toolName, toolArgs, toolCallId, agentName: state.currentAgent };
 }
 
 /**
@@ -1105,6 +1110,7 @@ async function* processAgentExecutionEvent(
     yield {
       type: "tool_call_start",
       toolName,
+      toolCallId: subAgentToolCallId,
       toolArgs: innerPayload.payload.args,
       agentName: state.currentAgent,
     };
@@ -1112,12 +1118,15 @@ async function* processAgentExecutionEvent(
     if (innerPayload?.payload?.toolCallId) {
       state.pendingToolCalls.delete(innerPayload.payload.toolCallId);
     }
-    yield await processToolResult(
-      innerPayload?.payload?.toolName,
-      innerPayload?.payload?.result,
-      state,
-      context,
-    );
+    yield {
+      ...(await processToolResult(
+        innerPayload?.payload?.toolName,
+        innerPayload?.payload?.result,
+        state,
+        context,
+      )),
+      toolCallId: innerPayload?.payload?.toolCallId,
+    };
   }
 }
 

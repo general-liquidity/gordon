@@ -19,8 +19,8 @@
  *      missing/malformed path FAILS the gate — never skips.
  *   4. LLM-judge regression (opt-in, key-gated) — activates when
  *      GORDON_EVAL_CANDIDATE points at a trajectory-fixture JSON. Baseline
- *      defaults to the committed dry-run fixture; override with
- *      GORDON_EVAL_BASELINE. Requires an LLM key (DEDALUS_API_KEY /
+ *      must be supplied with GORDON_EVAL_BASELINE as a captured, pinned
+ *      comparison cohort. Requires an LLM key (DEDALUS_API_KEY /
  *      OPENAI_API_KEY / INCEPTION_API_KEY) — activating without one fails
  *      the gate rather than silently passing on judge fallback.
  *
@@ -44,6 +44,7 @@ import {
   GOLD_TRACES_FIXTURE_PATH,
   parseGoldTraces,
   parseTrajectoryFixture,
+  validateScoredCohort,
   type TrajectoryFixtureFile,
 } from "../../../src/infra/domain/evals/fixtures/fixtureAdapter.ts";
 
@@ -149,10 +150,10 @@ console.log("[4/4] LLM-judge regression (opt-in)");
   const candPath = envPath("GORDON_EVAL_CANDIDATE");
   if (!candPath) {
     console.log(
-      "  – GORDON_EVAL_CANDIDATE not set; skipping (set it + an LLM key to activate; baseline defaults to the committed dry-run fixture)",
+      "  – GORDON_EVAL_CANDIDATE not set; skipping (requires captured baseline and candidate cohorts plus an LLM key)",
     );
   } else {
-    const basePath = envPath("GORDON_EVAL_BASELINE") ?? BASELINE_TRAJECTORIES_FIXTURE_PATH;
+    const basePath = envPath("GORDON_EVAL_BASELINE");
     const hasKey =
       envPath("DEDALUS_API_KEY") !== undefined ||
       envPath("OPENAI_API_KEY") !== undefined ||
@@ -160,8 +161,10 @@ console.log("[4/4] LLM-judge regression (opt-in)");
 
     if (!existsSync(candPath)) {
       fail(`GORDON_EVAL_CANDIDATE points at a missing file: ${candPath}`);
-    } else if (!existsSync(basePath)) {
-      fail(`baseline trajectory fixture missing: ${basePath}`);
+    } else if (!basePath || !existsSync(basePath)) {
+      fail(
+        "GORDON_EVAL_BASELINE must point to a captured baseline; dry-run fixtures cannot be scored",
+      );
     } else if (!hasKey) {
       // The judge degrades to passthrough scoring on client-init failure,
       // which would make this leg vacuously pass — refuse instead.
@@ -177,15 +180,19 @@ console.log("[4/4] LLM-judge regression (opt-in)");
         };
         const base = parseTrajectoryFixture(readJson(basePath));
         const cand = parseTrajectoryFixture(readJson(candPath));
+        validateScoredCohort(base, cand, generatedIds);
         const result = await runEvalSuite({
           scenarios,
           variants: [toVariant(base), toVariant(cand)],
+          requireCompleteEvidence: true,
         });
         const report = detectRegressions(result.results[0]!, result.results[1]!);
         if (report.hasBlockingRegression) {
           fail(`blocking regression: ${report.regressions.map((r) => r.scenarioId).join(", ")}`);
         } else {
-          ok(`no blocking regression (Δagg ${report.aggregateDelta})`);
+          ok(
+            `no blocking regression across ${scenarios.length}/${scenarios.length} cases (Δagg ${report.aggregateDelta})`,
+          );
         }
       } catch (err) {
         fail(`judge leg failed: ${err instanceof Error ? err.message : String(err)}`);

@@ -48,6 +48,8 @@ export interface RunSuiteInput {
   /** At least 2 variants required for relative ranking to be meaningful. */
   variants: ReadonlyArray<RunVariantInput>;
   judgeOptions?: JudgeOptions;
+  /** Fail closed instead of returning partial or fallback scores. */
+  requireCompleteEvidence?: boolean;
   /**
    * When set, runner uses the tri-judge panel instead of a single judge.
    * Pass `{}` to use `DEFAULT_PANEL`, or `{ panel: [...] }` to override
@@ -75,6 +77,39 @@ export async function runEvalSuite(input: RunSuiteInput): Promise<RunSuiteResult
       "runEvalSuite requires at least 2 variants for relative ranking. " +
         `Got ${input.variants.length}.`,
     );
+  }
+  if (input.requireCompleteEvidence) {
+    const ids = new Set(input.scenarios.map((scenario) => scenario.id));
+    const labels = new Set(input.variants.map((variant) => variant.variantLabel));
+    if (!ids.size || ids.size !== input.scenarios.length || labels.size !== input.variants.length) {
+      throw new Error(
+        "Scored evaluation requires a nonempty suite and distinct case/variant identities",
+      );
+    }
+    for (const variant of input.variants) {
+      for (const id of ids) {
+        if (!variant.trajectoriesByScenario.has(id)) {
+          throw new Error(`Missing scored trajectory for ${variant.variantLabel}/${id}`);
+        }
+      }
+      if (variant.trajectoriesByScenario.size !== ids.size) {
+        throw new Error(`Unexpected scored trajectory in ${variant.variantLabel}`);
+      }
+    }
+  }
+
+  function requireScores(scenarioId: string, scores: ReadonlyArray<{ id: string; score: number }>) {
+    if (!input.requireCompleteEvidence) return;
+    const ids = new Set(
+      scores.filter((score) => Number.isFinite(score.score)).map((row) => row.id),
+    );
+    if (
+      scores.length !== input.variants.length ||
+      ids.size !== scores.length ||
+      input.variants.some((variant) => !ids.has(variant.variantLabel))
+    ) {
+      throw new Error(`Judge did not produce the complete scored cohort for ${scenarioId}`);
+    }
   }
 
   // Build accumulators per variant.
@@ -160,6 +195,13 @@ export async function runEvalSuite(input: RunSuiteInput): Promise<RunSuiteResult
         { scenario, trajectories },
         input.panelOptions,
       );
+      if (
+        input.requireCompleteEvidence &&
+        (panelResult.quorum === 0 || panelResult.quorum < panelResult.panel.length)
+      ) {
+        throw new Error(`Judge panel unavailable for ${scenario.id}`);
+      }
+      requireScores(scenario.id, panelResult.consensus);
       judgeModelSeen =
         panelResult.panel.length > 0
           ? `panel(${panelResult.panel.map((p) => p.judgeModel).join(",")})`
@@ -178,6 +220,10 @@ export async function runEvalSuite(input: RunSuiteInput): Promise<RunSuiteResult
       }
     } else {
       const judgeResult = await judgeTrajectories({ scenario, trajectories }, input.judgeOptions);
+      if (input.requireCompleteEvidence && judgeResult.fallback) {
+        throw new Error(`Judge unavailable for ${scenario.id}: ${judgeResult.fallback.reason}`);
+      }
+      requireScores(scenario.id, judgeResult.scored);
       judgeModelSeen = judgeResult.judgeModel;
       for (const scored of judgeResult.scored) {
         const bucket = perVariantScenarios.get(scored.id);

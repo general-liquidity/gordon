@@ -11,6 +11,7 @@ import type { PassKResult } from "../process/passK.ts";
 import type { EvalScenario, EvalTrajectory } from "../types.ts";
 import type { EvalSandbox } from "./sandbox.ts";
 import { runScenarioLive } from "./runner.ts";
+import { randomUUID } from "node:crypto";
 
 export interface ProduceKRunsInput {
   scenario: EvalScenario;
@@ -41,7 +42,7 @@ export async function produceKRuns(input: ProduceKRunsInput): Promise<ProduceKRu
   const processResults: ProcessCheckResult[] = [];
 
   for (let i = 0; i < k; i++) {
-    const threadId = `eval-k-${input.scenario.id}-${i}`;
+    const threadId = `eval-k-${input.scenario.id}-${i}-${randomUUID()}`;
     const { trajectory, normalized } = await runScenarioLive(input.scenario, {
       sandbox: input.sandbox,
       dryRun: input.dryRun,
@@ -50,7 +51,7 @@ export async function produceKRuns(input: ProduceKRunsInput): Promise<ProduceKRu
     });
     trajectories.push(trajectory);
     normalizedTraces.push(normalized);
-    processResults.push(checkTrajectory(normalized));
+    processResults.push(checkTrajectory(normalized, input.scenario));
   }
 
   const passKResult = passKFromChecks(

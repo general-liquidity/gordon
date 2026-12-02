@@ -158,6 +158,13 @@ const TrajectoryEntrySchema = z.object({
   id: z.string().min(1),
   messages: z.array(MessageSchema).min(1),
   metadata: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
+  cost: z
+    .object({
+      costUsd: z.number().nonnegative().optional(),
+      tokens: z.number().int().nonnegative().optional(),
+      latencyMs: z.number().nonnegative().optional(),
+    })
+    .optional(),
 });
 
 const TrajectoryFixtureFileSchema = z.object({
@@ -186,6 +193,65 @@ const GoldTraceFixtureFileSchema = z.object({
 /** Parse + validate a trajectory fixture file (baseline or candidate). Throws on malformed input. */
 export function parseTrajectoryFixture(raw: unknown): TrajectoryFixtureFile {
   return TrajectoryFixtureFileSchema.parse(raw);
+}
+
+/** Validate the admitted model comparison separately from structural dry-run fixtures. */
+export function validateScoredCohort(
+  base: TrajectoryFixtureFile,
+  candidate: TrajectoryFixtureFile,
+  expectedIds: readonly string[],
+): void {
+  const expected = new Set(expectedIds);
+  if (!expected.size || expected.size !== expectedIds.length) {
+    throw new Error("Scored cohort requires a nonempty suite with distinct case IDs");
+  }
+  if (base.variantLabel === candidate.variantLabel) {
+    throw new Error("Scored cohort requires distinct variant labels");
+  }
+  const index = (fixture: TrajectoryFixtureFile) => {
+    const rows = new Map<string, EvalTrajectory>();
+    for (const row of fixture.trajectories) {
+      if (!expected.has(row.scenarioId) || rows.has(row.scenarioId)) {
+        throw new Error(`${fixture.variantLabel}: unexpected or duplicate case ${row.scenarioId}`);
+      }
+      if (row.metadata?.mode !== "captured") {
+        throw new Error(`${fixture.variantLabel}: case ${row.scenarioId} is not captured evidence`);
+      }
+      for (const key of ["caseDigest", "dataDigest", "providerDigest", "harnessDigest"] as const) {
+        const digest = row.metadata[key];
+        if (typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest)) {
+          throw new Error(`${fixture.variantLabel}: case ${row.scenarioId} has no ${key}`);
+        }
+      }
+      if (
+        typeof row.metadata.model !== "string" ||
+        !row.metadata.model.trim() ||
+        typeof row.metadata.repeat !== "number" ||
+        !Number.isSafeInteger(row.metadata.repeat) ||
+        row.metadata.repeat < 0
+      ) {
+        throw new Error(
+          `${fixture.variantLabel}: case ${row.scenarioId} has no model or repeat pin`,
+        );
+      }
+      rows.set(row.scenarioId, row);
+    }
+    if (rows.size !== expected.size || fixture.provenance.scenarioCount !== expected.size) {
+      throw new Error(
+        `${fixture.variantLabel}: captured ${rows.size}/${expected.size} required cases`,
+      );
+    }
+    return rows;
+  };
+  const baseline = index(base);
+  const next = index(candidate);
+  for (const id of expected) {
+    const before = baseline.get(id)!.metadata!;
+    const after = next.get(id)!.metadata!;
+    for (const key of ["caseDigest", "dataDigest", "providerDigest", "model", "repeat"] as const) {
+      if (before[key] !== after[key]) throw new Error(`Case ${id}: comparison changed ${key}`);
+    }
+  }
 }
 
 export interface ParsedGoldTraces {
